@@ -180,6 +180,22 @@ def _is_window_hung(hwnd: int) -> bool | None:
         return None
 
 
+def _is_login_window(hwnd: int) -> bool:
+    """True when this window is the WeChat QR-login window, not the main
+    chat window. The login window's class is mmui::LoginWindow (confirmed
+    2026-12-01: after a force-killed WeChat restart the 294x387 window
+    was a LoginWindow, no search box, no chat list -- every send burned
+    ~3 min on coordinate/Ctrl+F attempts that could never work). No
+    revive (hot-activate / wake / coords) can fix a login window; the
+    only fix is a QR scan on the laptop. Callers fail fast with a clear
+    message instead of blaming the group name.
+    """
+    try:
+        return win32gui.GetClassName(hwnd) == "mmui::LoginWindow"
+    except Exception:
+        return False
+
+
 def _window_has_search_box(hwnd: int) -> bool:
     """True when the sidebar search box is findable in this window's UIA
     tree. This is the cheapest reliable 'is the WeChat UI alive' probe:
@@ -222,11 +238,17 @@ def _hot_activate_uia(hwnd: int) -> bool:
         return False
     if not ok:
         return False
-    try:
-        time.sleep(0.5)
-        return _window_has_search_box(hwnd)
-    except Exception:
-        return False
+    # The mmui tree can take a moment to materialize after the gate
+    # write (2026-12-01: the write returned True yet the box was still
+    # missing after 0.5s). Re-probe a few times before giving up.
+    for _ in range(4):
+        time.sleep(1.0)
+        try:
+            if _window_has_search_box(hwnd):
+                return True
+        except Exception:
+            return False
+    return False
 
 
 def _all_weixin_hwnds(include_hidden: bool = False) -> list[tuple[int, int, bool]]:
@@ -379,6 +401,14 @@ def _freeze_error() -> RuntimeError:
             "kbd_send: WeChat frontend HUNG (UI thread not responding) -- "
             "send aborted; wait for WeChat to recover or restart WeChat "
             "(user-confirmed only, may need re-login)"
+        )
+    # Logged-out case (2026-12-01): the only window is the QR-login
+    # window, so no chat UI exists at all. Say so plainly -- this needs
+    # a QR scan on the laptop, not a revive.
+    if diag["best_hwnd"] is not None and _is_login_window(diag["best_hwnd"]):
+        return RuntimeError(
+            "kbd_send: WeChat is showing the login screen (not logged in) -- "
+            "scan the QR code on the laptop to log in, then retry"
         )
     if diag["windows"]:
         return RuntimeError(
@@ -1022,6 +1052,16 @@ def _open_group(group_name: str, hwnd: int | None = None) -> None:
     best = _best_weixin_hwnd()
     if best is not None:
         hwnd = best
+    # Fail fast on the QR-login window (2026-12-01): if WeChat is logged
+    # out, the only window is mmui::LoginWindow -- no search box, no chat
+    # list, and no revive (hot-activate / wake / coords / Ctrl+F) can
+    # ever open a group. Say so plainly instead of burning minutes on
+    # attempts that cannot work.
+    if hwnd and _is_login_window(hwnd):
+        raise RuntimeError(
+            "WeChat is showing the login screen (not logged in) -- "
+            "scan the QR code on the laptop to log in, then retry"
+        )
     # Skip the search when the target chat is already open (2026-11-17).
     # _current_chat_is_target is deliberately strict: it only returns
     # True on positive evidence (fresh open record + right chat kind);
@@ -1042,27 +1082,36 @@ def _open_group(group_name: str, hwnd: int | None = None) -> None:
         # be stale, not dead. First hot-activate the Qt accessibility
         # gate (the real fix for a collapsed UIA tree -- see
         # _hot_activate_uia), then fall back to the title-bar wake.
-        if not _window_has_search_box(hwnd):
-            log("kbd_send: search box missing, hot-activating UIA gate")
-            if _hot_activate_uia(hwnd):
-                try:
-                    if _open_group_sidebar(group_name, hwnd):
-                        _record_opened_chat(group_name)
-                        return
-                except RuntimeError:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    log("kbd_send: sidebar open after hot-activate failed:", exc)
-            log("kbd_send: search box still missing, waking window and re-probing")
-            if _wake_window(hwnd):
-                try:
-                    if _open_group_sidebar(group_name, hwnd):
-                        _record_opened_chat(group_name)
-                        return
-                except RuntimeError:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    log("kbd_send: sidebar open after wake failed:", exc)
+        # Two rounds (2026-12-01): the tree sometimes needs a second
+        # revive + a longer settle before it materializes; a single
+        # round was not enough on the 2026-12-01 morning freeze.
+        for _round in (1, 2):
+            if not _window_has_search_box(hwnd):
+                log("kbd_send: search box missing, hot-activating UIA gate (round %d)" % _round)
+                if _hot_activate_uia(hwnd):
+                    try:
+                        if _open_group_sidebar(group_name, hwnd):
+                            _record_opened_chat(group_name)
+                            return
+                    except RuntimeError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        log("kbd_send: sidebar open after hot-activate failed:", exc)
+                log("kbd_send: search box still missing, waking window and re-probing (round %d)" % _round)
+                if _wake_window(hwnd):
+                    try:
+                        if _open_group_sidebar(group_name, hwnd):
+                            _record_opened_chat(group_name)
+                            return
+                    except RuntimeError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        log("kbd_send: sidebar open after wake failed:", exc)
+                if _round == 1:
+                    # Let the UI settle before the second round.
+                    time.sleep(2.0)
+            else:
+                break
         # Dismiss any half-open sidebar search UI before the fallback.
         _key(win32con.VK_ESCAPE)
         time.sleep(0.5)
