@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -31,6 +32,19 @@ from dfy_wc_bridge.settings import load_settings
 # enforce it here. Cut at the first sentence end, or 150 chars.
 _MAX_REPLY_CHARS = 150
 _SENT_END = ("。", "！", "？", "\n")
+# MaiBot-style thinking-block stripping: the model sometimes leaks its
+# chain-of-thought into the visible reply. Strip those blocks before
+# anything else; a reply that is only thinking is replaced, never sent.
+_THINK_TAG_RE = re.compile(
+    r"<(think|thinking|analysis)>.*?</\1>", re.I | re.S)
+_THINK_HEADING_RE = re.compile(
+    r"(思考过程|思维链|Thinking Process|分析过程)[：:].*?(?=\n\S|\Z)",
+    re.S)
+_THINK_BRACKET_RE = re.compile(r"⌊.*?⌉", re.S)
+# Fallback when the reply is empty after stripping, or absurdly long:
+# MaiBot replaces an over-long ramble with a short default instead of
+# truncating mid-thought, which reads more natural in a group chat.
+_FALLBACK_REPLIES = ("喵～", "嗯嗯喵～", "知道啦喵～")
 
 
 @register(
@@ -62,19 +76,29 @@ class WechatBridge(Star):
         """Enforce one short sentence for WeChat group replies.
 
         The model keeps writing long analytical replies in group context
-        despite the persona brevity rule. Cut the reply to its first
-        sentence (or 150 chars) so the bot stays terse.
+        despite the persona brevity rule. First strip any leaked thinking
+        blocks (MaiBot-style); a reply that is only thinking is replaced
+        with a short default. Then cut the reply to its first sentence
+        (or 150 chars) so the bot stays terse.
         """
         umo = event.unified_msg_origin or ""
         if not umo.startswith("wechatauto:"):
             return
         text = (response.completion_text or "").strip()
-        if not text or len(text) <= _MAX_REPLY_CHARS:
+        # Strip leaked chain-of-thought before anything else.
+        text = _THINK_TAG_RE.sub("", text)
+        text = _THINK_BRACKET_RE.sub("", text)
+        text = _THINK_HEADING_RE.sub("", text).strip()
+        if not text:
+            response.completion_text = _FALLBACK_REPLIES[0]
+            return
+        if len(text) <= _MAX_REPLY_CHARS:
             # Short enough already; still cut at first sentence end.
             for i, ch in enumerate(text):
                 if ch in _SENT_END:
                     response.completion_text = text[: i + 1]
                     return
+            response.completion_text = text
             return
         for i, ch in enumerate(text[:_MAX_REPLY_CHARS]):
             if ch in _SENT_END:
