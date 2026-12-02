@@ -18,8 +18,8 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.append(_HERE)
 
-from astrbot.api import filter, logger
-from astrbot.api.event import AstrMessageEvent
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse
 from astrbot.api.star import Context, Star, register
 
