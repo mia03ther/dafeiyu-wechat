@@ -36,11 +36,88 @@ def _cdata(raw: str | None) -> str:
     return html.unescape(s).strip()
 
 
+def _parse_refermsg(text: str) -> tuple[str, str, List[Dict[str, Any]]]:
+    """Extract a quoted (replied-to) message from a <refermsg> block.
+
+    Returns (quoted_sender_name, quoted_text, media). The quoted text is
+    the original message's readable content; when the original was a link
+    share, its URL is returned in media so the poller can fetch it.
+    Returns ("", "", []) when there is no refermsg.
+    """
+    ref_m = re.search(r"<refermsg>(.*?)</refermsg>", text, re.I | re.S)
+    if not ref_m:
+        return "", "", []
+    ref = ref_m.group(1)
+    sender_m = re.search(r"<chatusr>(.*?)</chatusr>", ref, re.I | re.S)
+    sender = _cdata(sender_m.group(1)) if sender_m else ""
+    if not sender:
+        sender_m = re.search(r"<sender>(.*?)</sender>", ref, re.I | re.S)
+        sender = _cdata(sender_m.group(1)) if sender_m else ""
+    content_m = re.search(r"<content>(.*?)</content>", ref, re.I | re.S)
+    quoted = _cdata(content_m.group(1)) if content_m else ""
+    media: List[Dict[str, Any]] = []
+    if not quoted:
+        return sender, "", media
+    # Quoted content may itself be XML (link share / image / emoji).
+    if "<appmsg" in quoted:
+        title_m = re.search(r"<title>(.*?)</title>", quoted, re.I | re.S)
+        title = _cdata(title_m.group(1)) if title_m else ""
+        url_m = re.search(r"<url>(.*?)</url>", quoted, re.I | re.S)
+        url = _cdata(url_m.group(1)) if url_m else ""
+        des_m = re.search(r"<des>(.*?)</des>", quoted, re.I | re.S)
+        des = _cdata(des_m.group(1)) if des_m else ""
+        if url:
+            media.append({
+                "kind": "link",
+                "url": url,
+                "name": title,
+                "desc": des,
+            })
+        return sender, ("[链接] " + title if title else "[链接]"), media
+    if "<emoji" in quoted:
+        return sender, "[表情]", media
+    if "<img" in quoted:
+        return sender, "[图片]", media
+    # Plain text quote: strip any leftover tags.
+    quoted = re.sub(r"<[^>]+>", " ", quoted)
+    quoted = html.unescape(quoted)
+    quoted = " ".join(quoted.split())
+    return sender, quoted, media
+
+
 def parse_content(content: str) -> tuple[str, List[Dict[str, Any]]]:
     """微信的图片/表情/视频消息给的是整段 XML，这里拆成可读正文 + 结构化媒体。"""
     text = str(content or "").strip()
     if "<msg" not in text:
         return text, []
+    # 引用（回复）消息：先把被引用的原消息抽出来，再解析自己的评论。
+    # 以前这里没有 refermsg 处理，引用一条链接时整个消息会被当成
+    # “[链接] 标题”——用户的评论丢了，链接的 URL 也只进了 media 而
+    # 正文里看不到；引用纯文本时则完全读不到被引用的话。
+    ref_sender, ref_text, ref_media = _parse_refermsg(text)
+    if ref_sender or ref_text or ref_media:
+        # 自己的评论：去掉 refermsg 块后剩下的内容。
+        rest = re.sub(r"<refermsg>.*?</refermsg>", " ", text, flags=re.I | re.S)
+        title_m = re.search(r"<title>(.*?)</title>", rest, re.I | re.S)
+        comment = _cdata(title_m.group(1)) if title_m else ""
+        if not comment:
+            # 非 appmsg 引用：去掉所有 XML 标签后剩下的纯文本。
+            comment = re.sub(r"<[^>]+>", " ", rest)
+            comment = html.unescape(comment)
+            comment = " ".join(comment.split())
+        quoted_part = ""
+        if ref_text:
+            quoted_part = (
+                f"[引用 {ref_sender}：{ref_text}]" if ref_sender
+                else f"[引用：{ref_text}]"
+            )
+        if comment and quoted_part:
+            return f"{comment}\n{quoted_part}", ref_media
+        if quoted_part:
+            return quoted_part, ref_media
+        if comment:
+            return comment, ref_media
+        return "[引用]", ref_media
     media: List[Dict[str, Any]] = []
     emoji = re.search(r"<emoji\b([^>]*)>", text, re.I)
     if emoji:

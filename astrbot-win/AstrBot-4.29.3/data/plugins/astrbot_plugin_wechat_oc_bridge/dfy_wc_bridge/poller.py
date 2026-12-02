@@ -816,14 +816,18 @@ class WechatPoller:
                 # 都拼一份，AstrBot 存进历史后群聊窗口里同一段人设出现 28 次，
                 # 模型以为用户在刷屏（2026-11-23 08:34 回“这条我闭着眼都能背了”）。
                 # 人设只放系统提示词（每次 prompt 里 persona 段已有 906 字）。
-                pref = self._person_ref(chat, str(item.get("sender_uid") or ""))
-                if pref:
-                    refs.append(pref)
-                sref = self._summary_ref(chat, str(item.get("content") or ""))
+                # 引用消息不拼人设卡：被引用的话 + 发言人印象会让模型把
+                # “用户名 + 这句话 + 引用”重复一遍（2026-12-02 用户反馈）。
+                content = str(item.get("content") or "")
+                if "[引用" not in content:
+                    pref = self._person_ref(chat, str(item.get("sender_uid") or ""))
+                    if pref:
+                        refs.append(pref)
+                sref = self._summary_ref(chat, content)
                 if sref:
                     refs.append(sref)
                 if refs:
-                    item["content"] = "\n".join(refs) + "\n" + str(item.get("content") or "")
+                    item["content"] = "\n".join(refs) + "\n" + content
             self._last_bot_reply[chat] = time.time()
         self._note_bot_send(chat)
         self.context.get_event_queue().put_nowait(
