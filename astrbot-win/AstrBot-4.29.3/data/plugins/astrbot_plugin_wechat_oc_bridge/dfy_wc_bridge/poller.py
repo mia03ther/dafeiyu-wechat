@@ -1452,30 +1452,14 @@ class WechatPoller:
 
     def _summary_ref(self, chat: str, text: str) -> str:
         """Latest group summary (decayed), only on cold start or when the
-        message refers to the past. 迈阿醚 only for now."""
-        if chat != GROUP_MAI:
-            return ""
-        now = time.time()
-        cold = now - self._last_bot_reply.get(chat, 0.0) > 1800
-        past = any(w in text for w in PAST_WORDS)
-        if not cold and not past:
-            return ""
-        data = self._load_summary()
-        entry = (data.get("groups") or {}).get(chat) or {}
-        summaries = entry.get("summaries") or []
-        if not summaries:
-            return ""
-        latest = summaries[-1]
-        age_h = (now - float(latest.get("ts") or now)) / 3600.0
-        retention = float(latest.get("strength") or 1.0) * (
-            2.0 ** (-age_h / MEMORY_HALF_LIFE_H))
-        if retention <= MEMORY_FREEZE:
-            return ""
-        body = str(latest.get("text") or "").strip()
-        if not body:
-            return ""
-        return ("[内部参考：群聊摘要（可能有错，仅供理解上下文，不要逐字引用）："
-                + body + "]")
+        message refers to the past. 迈阿醚 only for now.
+
+        DISABLED 2026-12-02: the summary dumps the group's recent stories
+        (persona anecdotes like the 4060/LoRA saga) into the prompt and the
+        model regurgitates them verbatim into its reply, bypassing the
+        output hook. Re-enable only with a short, non-narrative form.
+        """
+        return ""
 
     # ---- auto-welcome (condition-triggered) ----
     def _already_welcomed(self, seq: int) -> bool:
