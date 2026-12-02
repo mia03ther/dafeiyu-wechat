@@ -45,6 +45,11 @@ _THINK_BRACKET_RE = re.compile(r"⌊.*?⌉", re.S)
 # MaiBot replaces an over-long ramble with a short default instead of
 # truncating mid-thought, which reads more natural in a group chat.
 _FALLBACK_REPLIES = ("喵～", "嗯嗯喵～", "知道啦喵～")
+# Echo-back pattern: the model quotes the sender's own words back at
+# them ("MIA_Ether，你那句'准备建设了'"). That is never a real reply;
+# it happens because the user's recent messages sit in the context.
+# Block it and fall back instead of sending the parroted line.
+_ECHO_RE = re.compile(r"你那句|你说的['\"“‘]|你刚才说")
 
 
 @register(
@@ -89,7 +94,9 @@ class WechatBridge(Star):
         text = _THINK_TAG_RE.sub("", text)
         text = _THINK_BRACKET_RE.sub("", text)
         text = _THINK_HEADING_RE.sub("", text).strip()
-        if not text:
+        if not text or _ECHO_RE.search(text):
+            # Empty after stripping, or parroting the sender's own words
+            # back at them ("MIA_Ether，你那句'准备建设了'"). Never send it.
             response.completion_text = _FALLBACK_REPLIES[0]
             return
         if len(text) <= _MAX_REPLY_CHARS:
