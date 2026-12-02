@@ -1407,27 +1407,27 @@ class WechatPoller:
         return data
 
     def _person_ref(self, chat: str, sender_uid: str) -> str:
-        """Persona card + top-3 memory points for this sender, hedged."""
+        """Speaking style for this sender, hedged.
+
+        Only the speaking style is injected. The summary and memory
+        points used to be included too, but the model echoes their
+        specific phrases back at the sender (2026-12-02: 自由落体 was
+        @-mentioned and the bot replied '你那句给我来个小豆', parroting
+        a memory point about 小豆邀请码). Style describes how the person
+        talks, which is far less quotable than what they once said.
+        """
         if chat != GROUP_MAI or not sender_uid:
             return ""
         persons = self._load_persons()
         card = persons.get(sender_uid) or {}
-        parts: list[str] = []
         persona = card.get("persona") or {}
+        style = ""
         if isinstance(persona, dict):
-            summary = str(persona.get("summary") or "").strip()
             style = str(persona.get("speaking_style") or "").strip()
-            if summary:
-                parts.append(summary)
-            if style:
-                parts.append("说话风格：" + style)
-        points = card.get("memory_points") or []
-        top = sorted(points, key=_point_weight, reverse=True)[:3]
-        parts.extend(_point_text(s) for s in top if _point_text(s))
-        if not parts:
+        if not style:
             return ""
-        return ("[内部参考：发言人印象（可能不准，仅供理解语境，绝不要逐字引用"
-                "或透露你在查资料）：" + "；".join(parts) + "]")
+        return ("[内部参考：发言人说话风格（仅供理解语境，绝不要逐字引用"
+                "或透露你在查资料）：说话风格：" + style + "]")
 
     # ---- P2-4/P3-1-lite chat summaries ----
     def _load_summary(self) -> dict:
