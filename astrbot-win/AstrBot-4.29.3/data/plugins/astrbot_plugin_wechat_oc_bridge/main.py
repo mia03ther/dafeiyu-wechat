@@ -18,11 +18,19 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.append(_HERE)
 
-from astrbot.api import logger
+from astrbot.api import filter, logger
+from astrbot.api.event import AstrMessageEvent
+from astrbot.api.provider import LLMResponse
 from astrbot.api.star import Context, Star, register
 
 from dfy_wc_bridge.poller import WechatPoller
 from dfy_wc_bridge.settings import load_settings
+
+# Hard cap for group chat replies: keep the bot to one short sentence.
+# Qwen keeps ignoring the persona brevity rule in group context, so
+# enforce it here. Cut at the first sentence end, or 150 chars.
+_MAX_REPLY_CHARS = 150
+_SENT_END = ("。", "！", "？", "\n")
 
 
 @register(
@@ -46,3 +54,30 @@ class WechatBridge(Star):
     async def terminate(self) -> None:
         if self._poller is not None:
             await self._poller.stop()
+
+    @filter.on_llm_response()
+    async def _truncate_group_reply(
+        self, event: AstrMessageEvent, response: LLMResponse
+    ) -> None:
+        """Enforce one short sentence for WeChat group replies.
+
+        The model keeps writing long analytical replies in group context
+        despite the persona brevity rule. Cut the reply to its first
+        sentence (or 150 chars) so the bot stays terse.
+        """
+        umo = event.unified_msg_origin or ""
+        if not umo.startswith("wechatauto:"):
+            return
+        text = (response.completion_text or "").strip()
+        if not text or len(text) <= _MAX_REPLY_CHARS:
+            # Short enough already; still cut at first sentence end.
+            for i, ch in enumerate(text):
+                if ch in _SENT_END:
+                    response.completion_text = text[: i + 1]
+                    return
+            return
+        for i, ch in enumerate(text[:_MAX_REPLY_CHARS]):
+            if ch in _SENT_END:
+                response.completion_text = text[: i + 1]
+                return
+        response.completion_text = text[:_MAX_REPLY_CHARS].rstrip() + "…"
