@@ -1010,10 +1010,13 @@ class WechatPoller:
         return item
 
     def _link_url(self, item: dict) -> str:
-        """Link URL from media (kind == 'link'), or ''.
+        """Link URL from media (kind == 'link'), or from inline text.
 
         io-wechat's parse_content puts the appmsg <url> in media since
         2026-11-25; before that the bot only ever saw a bare title.
+        Plain-text messages can also carry an inline http(s) URL
+        (2026-12-03: Crownfall @ the bot with a bare URL in text and the
+        bot parroted it instead of reading the page).
         """
         for m in (item.get("media") or []):
             if not isinstance(m, dict):
@@ -1023,7 +1026,10 @@ class WechatPoller:
             url = str(m.get("url") or "").strip()
             if url.startswith(("http://", "https://")):
                 return url
-        return ""
+        m = re.search(
+            r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+",
+            str(item.get("content") or ""))
+        return m.group(0).rstrip(".,;!?)") if m else ""
 
     async def _maybe_fetch_link(self, item: dict) -> dict:
         """Link message -> fetch the page and replace the bare tag with a summary.
@@ -1033,22 +1039,33 @@ class WechatPoller:
         later @-question about the link can attach it (see
         _maybe_attach_link). Never raises; on any failure the tag is marked
         as unreadable so the LLM does not invent the link's contents.
+
+        Also fetches inline URLs in ordinary text (2026-12-03): an
+        @-message carrying a bare URL in text ("你去玩玩，用浏览器实际游玩")
+        never hit this path, so the bot parroted the message instead of
+        reading the page. Inline URLs are fetched and cached only; the
+        message text itself is left untouched.
         """
         text = str(item.get("content") or "").strip()
-        if not text.startswith("[链接]"):
-            return item
         if str(item.get("chat_type") or "") != "group":
             return item
         url = self._link_url(item)
-        title = text[len("[链接]"):].strip()
         if not url:
-            item = dict(item)
-            item["content"] = (
-                f"[链接：{title}（没有链接地址，不要猜测里面有什么）]"
-                if title else "[链接（没有链接地址，不要猜测里面有什么）]"
-            )
-            self._cache_link(item)
             return item
+        if not text.startswith("[链接]"):
+            # Inline URL in ordinary text: fetch and cache only.
+            try:
+                body = await asyncio.to_thread(_fetch_link_sync, url)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[wechat_bridge] 链接抓取异常: {exc}")
+                body = None
+            if body:
+                cached = dict(item)
+                cached["content"] = f"[链接：{body}]"
+                self._cache_link(cached)
+                logger.info(f"[wechat_bridge] 内联链接已抓取: {url[:60]}")
+            return item
+        title = text[len("[链接]"):].strip()
         try:
             body = await asyncio.to_thread(_fetch_link_sync, url)
         except Exception as exc:  # noqa: BLE001
@@ -1091,8 +1108,11 @@ class WechatPoller:
         cached = self._last_link.get(chat)
         fresh = cached is not None and now - cached[0] < 300
         # 问链接的信号：提到链接/这是什么/什么意思，或者刚发过链接
-        # （60 秒内）就 @ 提问。
-        asks_link = any(w in text for w in (
+        # （60 秒内）就 @ 提问；或者当前消息本身就带了一个链接
+        # （2026-12-03：@ 消息里内联 URL 时也要把刚抓的内容贴进去，
+        # 否则模型只能复读原消息）。
+        has_url = bool(re.search(r"https?://", text))
+        asks_link = has_url or any(w in text for w in (
             "链接", "这是什么", "什么意思", "讲了什么", "里面", "看看", "点开"))
         if not asks_link and not (fresh and now - cached[0] < 60):
             return item
