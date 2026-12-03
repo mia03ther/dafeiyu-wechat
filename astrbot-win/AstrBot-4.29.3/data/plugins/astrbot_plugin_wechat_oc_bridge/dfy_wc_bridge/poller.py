@@ -622,7 +622,18 @@ class WechatPoller:
         # reply gets a one-sentence description when a real image URL is
         # available, so DeepSeek can react to what it actually sees.
         # Any failure falls back silently to the plain tag.
+        text_before = str(item.get("content") or "").strip()
+        is_bare_media = (
+            str(item.get("chat_type") or "") == "group"
+            and text_before in ("[图片]", "[表情]")
+        )
         item = await self._maybe_caption(item)
+        if is_bare_media:
+            # Caption is cached for later @-questions; the message itself
+            # is dropped. The LLM must never commentate on a bare meme:
+            # the group hates it ("正常人谁会解说表情包"). The sticker
+            # reply above already had its chance; silence is the answer.
+            return
         # Link (2026-11-25): a [链接] gets its page fetched and summarised
         # so the bot can answer "这什么意思" instead of "光秃秃的标题".
         item = await self._maybe_fetch_link(item)
