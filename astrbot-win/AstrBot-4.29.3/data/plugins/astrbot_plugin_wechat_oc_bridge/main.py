@@ -49,7 +49,9 @@ _FALLBACK_REPLIES = ("喵～", "嗯嗯喵～", "知道啦喵～")
 # them ("MIA_Ether，你那句'准备建设了'"). That is never a real reply;
 # it happens because the user's recent messages sit in the context.
 # Block it and fall back instead of sending the parroted line.
-_ECHO_RE = re.compile(r"你那句|你说的['\"“‘]|你刚才说")
+# NOTE: a quote char must follow the phrase, so a plain "你说的对"
+# (you're right) is not blocked.
+_ECHO_RE = re.compile(r"你那句['\"“‘]|你说的['\"“‘]|你刚才说['\"“‘]")
 
 
 @register(
