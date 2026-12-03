@@ -52,6 +52,10 @@ _FALLBACK_REPLIES = ("喵～", "嗯嗯喵～", "知道啦喵～")
 # NOTE: a quote char must follow the phrase, so a plain "你说的对"
 # (you're right) is not blocked.
 _ECHO_RE = re.compile(r"你那句['\"“‘]|你说的['\"“‘]|你刚才说['\"“‘]")
+# Narrator pattern: the model describes what the user did instead of
+# responding ("MIA_Ether 发了个链接，让大家用浏览器实际游玩").
+# A reply that narrates the user's action is never useful.
+_PARROT_RE = re.compile(r"发了个链接|发了一个链接|分享了个链接|分享了一个链接")
 
 
 @register(
@@ -96,9 +100,9 @@ class WechatBridge(Star):
         text = _THINK_TAG_RE.sub("", text)
         text = _THINK_BRACKET_RE.sub("", text)
         text = _THINK_HEADING_RE.sub("", text).strip()
-        if not text or _ECHO_RE.search(text):
-            # Empty after stripping, or parroting the sender's own words
-            # back at them ("MIA_Ether，你那句'准备建设了'"). Never send it.
+        if not text or _ECHO_RE.search(text) or _PARROT_RE.search(text):
+            # Empty after stripping, parroting the sender's own words,
+            # or narrating what the user did ("X 发了个链接"). Never send it.
             response.completion_text = _FALLBACK_REPLIES[0]
             return
         if len(text) <= _MAX_REPLY_CHARS:

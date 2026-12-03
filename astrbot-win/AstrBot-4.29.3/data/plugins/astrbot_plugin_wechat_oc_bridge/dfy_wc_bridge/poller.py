@@ -1119,7 +1119,10 @@ class WechatPoller:
         if not fresh:
             return item
         item = dict(item)
-        item["content"] = f"{cached[1]}\n{text}"
+        item["content"] = (
+            f"{cached[1]}\n{text}"
+            "\n[回答时请根据上面的链接内容，不要只复述用户原话。]"
+        )
         return item
 
     async def _maybe_websearch(self, item: dict) -> dict:
