@@ -31,6 +31,7 @@ groups, so _open_group works for a contact display name unchanged.
 from __future__ import annotations
 
 import ctypes
+import os
 import time
 
 try:
@@ -56,8 +57,30 @@ def _set_clipboard(text: str) -> None:
         win32clipboard.CloseClipboard()
 
 def _set_clipboard_image(path: str) -> None:
-    """Put an image file on the clipboard as CF_DIB so Ctrl+V pastes it
-    into WeChat as a picture/sticker."""
+    """Put an image file on the clipboard so Ctrl+V pastes it into WeChat.
+
+    GIFs go as CF_HDROP (the actual file) so the animation survives:
+    pasting a GIF as CF_DIB flattens it to a single static frame, which
+    is why stolen GIF stickers arrived as still pictures. Other images
+    go as CF_DIB (bitmap), as before.
+    """
+    if path.lower().endswith(".gif"):
+        import struct
+
+        # DROPFILES: pFiles=20, pt=(0,0), fNC=FALSE, fWide=TRUE (Unicode).
+        # File list: UTF-16LE paths, each null-terminated, double-null
+        # terminated at the end.
+        header = struct.pack("IiiII", 20, 0, 0, 0, 1)
+        files = (
+            os.path.abspath(path).encode("utf-16-le") + b"\x00\x00\x00\x00"
+        )
+        win32clipboard.OpenClipboard()
+        try:
+            win32clipboard.EmptyClipboard()
+            win32clipboard.SetClipboardData(win32con.CF_HDROP, header + files)
+        finally:
+            win32clipboard.CloseClipboard()
+        return
     from PIL import Image
     import io
     im = Image.open(path)
