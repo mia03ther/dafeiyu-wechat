@@ -22,6 +22,17 @@ from .io_client import IoWechatClient
 SPLIT_FLAG = r"C:\dafeiyu-open\split_disabled"
 MAX_SEGMENTS = 3
 
+# Safety net: the on_llm_response hook in main.py strips these, but
+# proactive replies bypass that hook (2026-12-03 14:50: a proactive
+# reply carried "REACT 表情80(80)" with no prompt_audit entry, so the
+# hook never saw it). Clean here so nothing leaky ever reaches WeChat,
+# whichever path generated the reply. Mirrors the patterns in main.py.
+_REACT_RE = re.compile(r"\s*react\s*表情.*$", re.IGNORECASE | re.DOTALL)
+_THINK_TAG_RE = re.compile(r"<(think|thinking|analysis)>.*?</\1>", re.I | re.S)
+_THINK_BRACKET_RE = re.compile(r"⌊.*?⌉", re.S)
+_THINK_HEADING_RE = re.compile(
+    r"(思考过程|思维链|Thinking Process|分析过程)[：:].*?(?=\n\S|\Z)", re.S)
+
 
 def _split_segments(text: str) -> list[str]:
     """Split a reply into <=3 sentence segments (MaiBot-style).
@@ -77,8 +88,14 @@ async def send_chain(
     switch 时保持原来的一次性发送。
     """
     text = chain_text(message)
+    # Last-resort cleaning (see module comment): strip leaked thinking
+    # and a hallucinated "REACT 表情 N" suffix before anything is sent.
+    text = _THINK_TAG_RE.sub("", text)
+    text = _THINK_BRACKET_RE.sub("", text)
+    text = _THINK_HEADING_RE.sub("", text)
+    text = _REACT_RE.sub("", text).strip()
     if not text:
-        # 只有 At/Reply/媒体段的回合，不往微信里灌空白消息
+        # Only thinking / only a hallucinated suffix: send nothing.
         return
     is_group = str(session_id or "").endswith("@chatroom")
     if not is_group or os.path.exists(SPLIT_FLAG):
