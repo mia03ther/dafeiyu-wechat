@@ -135,7 +135,13 @@ WEBSEARCH_TIMEOUT_S = 15
 # serve readable HTML to a browser UA; JS-only pages fail and are marked
 # unreadable instead of hallucinated.
 LINK_FETCH_TIMEOUT_S = 12
-LINK_FETCH_MAX_CHARS = 1500
+# Link fetch keeps the first 6000 chars of readable page text.
+# Was 1500: the bot only read the top of a page and missed what came
+# below (2026-12-03: Hearthly looks like a smart-home product at the
+# top but turns into a horror site further down; the bot called it
+# "high-tech" because it never saw the rest). 6000 covers most pages
+# end to end.
+LINK_FETCH_MAX_CHARS = 6000
 
 # Logistic-regression weights (MaiBot reply_likelihood.py, fitted offline).
 LOGIT_W = {
