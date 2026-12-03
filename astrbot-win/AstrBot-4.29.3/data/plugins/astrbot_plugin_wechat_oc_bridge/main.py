@@ -29,8 +29,12 @@ from dfy_wc_bridge.settings import load_settings
 
 # Hard cap for group chat replies: keep the bot to one short sentence.
 # Qwen keeps ignoring the persona brevity rule in group context, so
-# enforce it here. Cut at the first sentence end, or 150 chars.
+# enforce it here. Cut at the first sentence end, at the first clause
+# comma after 20 chars, or 150 chars.
 _MAX_REPLY_CHARS = 150
+# Minimum reply length before a clause comma may cut it. Below this a
+# comma is part of a short opener ("行吧，那我先去…") and must not cut.
+_CLAUSE_MIN_CHARS = 20
 _SENT_END = ("。", "！", "？", "\n")
 # MaiBot-style thinking-block stripping: the model sometimes leaks its
 # chain-of-thought into the visible reply. Strip those blocks before
@@ -89,8 +93,11 @@ class WechatBridge(Star):
         The model keeps writing long analytical replies in group context
         despite the persona brevity rule. First strip any leaked thinking
         blocks (MaiBot-style); a reply that is only thinking is replaced
-        with a short default. Then cut the reply to its first sentence
-        (or 150 chars) so the bot stays terse.
+        with a short default. Then cut the reply to its first sentence,
+        its first clause comma after 20 chars, or 150 chars, so the bot
+        stays terse. The comma cut matters because the model packs its
+        analysis into one run-on sentence with commas and no sentence
+        end until the very last character.
         """
         umo = event.unified_msg_origin or ""
         if not umo.startswith("wechatauto:"):
@@ -105,16 +112,19 @@ class WechatBridge(Star):
             # or narrating what the user did ("X 发了个链接"). Never send it.
             response.completion_text = _FALLBACK_REPLIES[0]
             return
-        if len(text) <= _MAX_REPLY_CHARS:
-            # Short enough already; still cut at first sentence end.
-            for i, ch in enumerate(text):
-                if ch in _SENT_END:
-                    response.completion_text = text[: i + 1]
-                    return
-            response.completion_text = text
-            return
+        # Find the earliest cut: first sentence end, or first clause comma
+        # after _CLAUSE_MIN_CHARS. Hard cap at _MAX_REPLY_CHARS.
+        cut = _MAX_REPLY_CHARS
         for i, ch in enumerate(text[:_MAX_REPLY_CHARS]):
             if ch in _SENT_END:
-                response.completion_text = text[: i + 1]
-                return
-        response.completion_text = text[:_MAX_REPLY_CHARS].rstrip() + "…"
+                cut = i + 1
+                break
+            if ch == "，" and i >= _CLAUSE_MIN_CHARS:
+                cut = i
+                break
+        if cut >= len(text):
+            response.completion_text = text
+        elif cut >= _MAX_REPLY_CHARS:
+            response.completion_text = text[:_MAX_REPLY_CHARS].rstrip() + "…"
+        else:
+            response.completion_text = text[:cut].rstrip()
