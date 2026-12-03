@@ -60,6 +60,11 @@ _ECHO_RE = re.compile(r"你那句['\"“‘]|你说的['\"“‘]|你刚才说['
 # responding ("MIA_Ether 发了个链接，让大家用浏览器实际游玩").
 # A reply that narrates the user's action is never useful.
 _PARROT_RE = re.compile(r"发了个链接|发了一个链接|分享了个链接|分享了一个链接")
+# Hallucinated "REACT 表情 N" suffix: the model invents a react action
+# that does not exist ("REACT 表情 80", "REACT 表情 5(5)"). It is
+# always a suffix, so strip it and everything after it; the text
+# before it is usually a fine reply.
+_REACT_RE = re.compile(r"\s*react\s*表情.*$", re.IGNORECASE | re.DOTALL)
 
 
 @register(
@@ -107,6 +112,8 @@ class WechatBridge(Star):
         text = _THINK_TAG_RE.sub("", text)
         text = _THINK_BRACKET_RE.sub("", text)
         text = _THINK_HEADING_RE.sub("", text).strip()
+        # Strip a hallucinated "REACT 表情 N" suffix (see _REACT_RE).
+        text = _REACT_RE.sub("", text).strip()
         if not text or _ECHO_RE.search(text) or _PARROT_RE.search(text):
             # Empty after stripping, parroting the sender's own words,
             # or narrating what the user did ("X 发了个链接"). Never send it.
