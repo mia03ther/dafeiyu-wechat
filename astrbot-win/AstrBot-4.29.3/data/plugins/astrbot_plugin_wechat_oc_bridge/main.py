@@ -88,6 +88,10 @@ _PLANNER_SYSTEM = (
     "不要评价回复价值，不要写回复原因，不要指导如何回复。"
     "先输出这段转述，然后单独一行写力度：【力度：简短】或【力度：正常】。"
     "简短=日常闲聊，随口接一句；正常=对方在提问或需要一个明确回答。"
+    "如果对话中出现群友可能不懂的高级/专业名词（技术术语、黑话、"
+    "缩写等），再单独一行写：【科普：名词=一句话通俗解释】。"
+    "只科普真正高级的词，日常词、常见词不要科普；没有需要科普的词"
+    "就不写这一行。"
 )
 # Tier instruction, appended to the Planner's user prompt as well as the
 # system prompt: DeepSeek-flash ignored it when it lived only in the
@@ -95,7 +99,10 @@ _PLANNER_SYSTEM = (
 # Tier instruction, appended to the Planner's user prompt as well as the
 # system prompt: DeepSeek-flash ignored it when it lived only in the
 # system prompt (tier test 2026-12-04: 0/4 scenarios marked a tier).
-_PLANNER_PROMPT_SUFFIX = "\n\n转述后单独一行写力度：【力度：简短】或【力度：正常】。"
+_PLANNER_PROMPT_SUFFIX = (
+    "\n\n转述后单独一行写力度：【力度：简短】或【力度：正常】。"
+    "如有群友可能不懂的高级名词，再单独一行写【科普：名词=一句话通俗解释】。"
+)
 # Reply tiers (MaiBot reply_style, 2026-12-04): the Planner picks the
 # tier and the hook appends the matching guidance. Only two tiers:
 # the user's one-sentence rule (enforced by the truncation hook) caps
@@ -307,6 +314,17 @@ class WechatBridge(Star):
             paraphrase = (
                 paraphrase[:tier_match.start()] + paraphrase[tier_match.end():]
             ).strip()
+        # Plain-language explainer (user request 2026-12-04): when the
+        # Planner flags an advanced term the group may not know, pass
+        # its one-sentence explanation on so the reply can weave it in.
+        # Strip the marker from the paraphrase; absent means no term.
+        kepu_match = re.search(r"【科普：([^=】]+)=([^】]+)】", paraphrase)
+        kepu = None
+        if kepu_match:
+            kepu = (kepu_match.group(1).strip(), kepu_match.group(2).strip())
+            paraphrase = (
+                paraphrase[:kepu_match.start()] + paraphrase[kepu_match.end():]
+            ).strip()
         if len(paraphrase) > _PLANNER_MAX_CHARS:
             paraphrase = paraphrase[:_PLANNER_MAX_CHARS]
         req.system_prompt = (
@@ -316,6 +334,14 @@ class WechatBridge(Star):
             + "\n（按转述理解局面，不要逐字引用群友原话。）"
             + "\n" + _TIER_GUIDANCE[tier]
         )
+        if kepu:
+            req.system_prompt += (
+                "\n【科普】群友可能不懂“" + kepu[0] + "”："
+                + kepu[1]
+                + "回话时顺带用一句话通俗解释一下，塔菲语气，别讲课。"
+            )
         logger.info(
-            f"[wechat_bridge] Planner 转述已附加 ({len(paraphrase)}字, 力度{tier})"
+            f"[wechat_bridge] Planner 转述已附加 ({len(paraphrase)}字, 力度{tier}"
+            + (f", 科普{kepu[0]}" if kepu else "")
+            + ")"
         )
