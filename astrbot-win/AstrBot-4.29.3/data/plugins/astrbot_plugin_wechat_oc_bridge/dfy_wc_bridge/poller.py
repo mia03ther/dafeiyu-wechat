@@ -213,7 +213,7 @@ CAPTION_TIMEOUT_S = 30
 # Hard whitelist (2026-11-16 fix): the ONLY groups the bot may reply in.
 # Hardcoded on purpose -- does NOT depend on settings/config loading, so a
 # config-load bug can never open the bot to every group again.
-ALLOWED_GROUP_UIDS = {"45270768515@chatroom", "54306443862@chatroom"}
+ALLOWED_GROUP_UIDS = {"54306443862@chatroom"}
 
 # Filler-only messages: proactive reply probability cut to near zero.
 FILLERS = {
