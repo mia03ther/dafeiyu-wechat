@@ -86,8 +86,25 @@ _PLANNER_SYSTEM = (
     "梳理上文核心逻辑，提炼关键事实结论。"
     "不要原文引用，不要复制任何人的原话；"
     "不要评价回复价值，不要写回复原因，不要指导如何回复。"
-    "只输出这段转述，不要任何前缀。"
+    "先输出这段转述，然后单独一行写力度：【力度：简短】或【力度：正常】。"
+    "简短=日常闲聊，随口接一句；正常=对方在提问或需要一个明确回答。"
 )
+# Tier instruction, appended to the Planner's user prompt as well as the
+# system prompt: DeepSeek-flash ignored it when it lived only in the
+# system prompt (tier test 2026-12-04: 0/4 scenarios marked a tier).
+# Tier instruction, appended to the Planner's user prompt as well as the
+# system prompt: DeepSeek-flash ignored it when it lived only in the
+# system prompt (tier test 2026-12-04: 0/4 scenarios marked a tier).
+_PLANNER_PROMPT_SUFFIX = "\n\n转述后单独一行写力度：【力度：简短】或【力度：正常】。"
+# Reply tiers (MaiBot reply_style, 2026-12-04): the Planner picks the
+# tier and the hook appends the matching guidance. Only two tiers:
+# the user's one-sentence rule (enforced by the truncation hook) caps
+# length, so a "long" tier would be cut to one sentence anyway -- it is
+# deliberately omitted until the user relaxes the brevity rule.
+_TIER_GUIDANCE = {
+    "简短": "【回复力度：简短】随口接一句就行，1-2句日常口语。",
+    "正常": "【回复力度：正常】直接回答对方的问题，一次只说一个点。",
+}
 _PLANNER_TIMEOUT_S = 15.0
 _PLANNER_HISTORY_TURNS = 6
 _PLANNER_MAX_CHARS = 300
@@ -216,7 +233,7 @@ class WechatBridge(Star):
         try:
             resp = await asyncio.wait_for(
                 provider.text_chat(
-                    prompt=situation,
+                    prompt=situation + _PLANNER_PROMPT_SUFFIX,
                     contexts=[],
                     system_prompt=_PLANNER_SYSTEM,
                 ),
@@ -228,6 +245,16 @@ class WechatBridge(Star):
             return
         if not paraphrase:
             return
+        if len(paraphrase) > _PLANNER_MAX_CHARS + 20:
+            paraphrase = paraphrase[:_PLANNER_MAX_CHARS + 20]
+        # Reply tier: the Planner's last line picks 简短/正常. Strip the
+        # marker out of the paraphrase; default to 简短 when absent.
+        tier_match = re.search(r"【力度：(简短|正常)】", paraphrase)
+        tier = tier_match.group(1) if tier_match else "简短"
+        if tier_match:
+            paraphrase = (
+                paraphrase[:tier_match.start()] + paraphrase[tier_match.end():]
+            ).strip()
         if len(paraphrase) > _PLANNER_MAX_CHARS:
             paraphrase = paraphrase[:_PLANNER_MAX_CHARS]
         req.system_prompt = (
@@ -235,5 +262,8 @@ class WechatBridge(Star):
             + "\n[当前局面转述]\n"
             + paraphrase
             + "\n（按转述理解局面，不要逐字引用群友原话。）"
+            + "\n" + _TIER_GUIDANCE[tier]
         )
-        logger.info(f"[wechat_bridge] Planner 转述已附加 ({len(paraphrase)}字)")
+        logger.info(
+            f"[wechat_bridge] Planner 转述已附加 ({len(paraphrase)}字, 力度{tier})"
+        )
