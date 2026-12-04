@@ -825,12 +825,23 @@ class WechatPoller:
         merged = self._merge_items(batch["items"])
         proactive = False
         if not batch.get("has_mention") and str(merged.get("chat_type") or "") == "group":
-            # One proactive roll per batch, using the combined text.
-            allowed, reason = self._proactive_allowed(
-                chat, merged, pending=len(batch["items"]))
-            proactive = allowed
-            if not allowed and reason in ("cooldown", "throttle", "budget"):
-                await self._maybe_busy_reply(chat)
+            # Owner bypass (2026-12-05): the bot runs on the owner's
+            # WeChat, so the owner is its primary user. The proactive
+            # gate (cooldown / throttle / quota / probability) kept
+            # dropping the owner's messages, and the owner felt the bot
+            # "never replies to me". The owner always gets a reply;
+            # debounce batching keeps a burst to one reply, and the hook
+            # keeps it to one short sentence.
+            root = self._root_user_wxid()
+            if root and str(merged.get("sender_uid") or "").strip() == root:
+                proactive = True
+            else:
+                # One proactive roll per batch, using the combined text.
+                allowed, reason = self._proactive_allowed(
+                    chat, merged, pending=len(batch["items"]))
+                proactive = allowed
+                if not allowed and reason in ("cooldown", "throttle", "budget"):
+                    await self._maybe_busy_reply(chat)
         self._emit(merged, chat, proactive=proactive)
 
     async def _maybe_busy_reply(self, chat: str) -> None:
