@@ -142,6 +142,10 @@ LINK_FETCH_TIMEOUT_S = 12
 # "high-tech" because it never saw the rest). 6000 covers most pages
 # end to end.
 LINK_FETCH_MAX_CHARS = 6000
+# How long a fetched link stays attachable to a later @-question.
+# Was 300s: a link quoted and asked about 6 minutes later was already
+# stale. 1800s (30 min) covers a normal back-and-forth about a link.
+LINK_CACHE_TTL_S = 1800
 
 # Logistic-regression weights (MaiBot reply_likelihood.py, fitted offline).
 LOGIT_W = {
@@ -191,6 +195,16 @@ def _point_text(s: str) -> str:
     return body.strip()
 
 
+def _sticker_moods(caption: str) -> set[str]:
+    """Mood groups whose keywords appear in a sticker caption."""
+    text = caption or ""
+    return {
+        mood
+        for mood, words in STICKER_MOODS.items()
+        if any(w in text for w in words)
+    }
+
+
 # Sticker steal & reuse (MaiBot-style, 2026-11-16): when someone sends a
 # sticker/image in a group, the bot sometimes answers with a random sticker
 # from its stolen library instead of a text reply. Library is filled by
@@ -198,6 +212,25 @@ def _point_text(s: str) -> str:
 STICKER_DIR = r"C:\dafeiyu-open\stickers"
 STICKER_REPLY_CHANCE = 0.4
 STICKER_EXTS = {".png", ".gif", ".jpg", ".jpeg", ".webp"}
+# Smart sticker pick (2026-12-04): the library is batch-captioned into
+# captions.json (caption_stickers.py, Qwen3-VL). When the bot answers a
+# sticker, it captions the trigger first, then picks a library sticker
+# whose caption shares its mood instead of a random one. No mood
+# overlap -> random fallback, so the reply never blocks on matching.
+STICKER_CAPTIONS_PATH = os.path.join(STICKER_DIR, "captions.json")
+STICKER_MOODS = {
+    "happy": ("开心", "高兴", "大笑", "微笑", "笑着", "哈哈", "喜", "快乐", "兴奋", "激动", "嗨", "耶", "庆祝", "生日", "恭喜", "得意"),
+    "sad": ("难过", "伤心", "哭", "眼泪", "委屈", "沮丧", "难受", "失落"),
+    "angry": ("生气", "怒", "愤怒", "骂", "凶", "瞪", "烦"),
+    "confused": ("困惑", "疑惑", "问号", "懵", "不懂", "迷茫"),
+    "cute": ("可爱", "萌", "亲", "抱", "撒娇", "猫", "喵", "喜欢", "爱"),
+    "food": ("吃", "喝", "饭", "零食", "美食", "饿", "馋"),
+    "sleep": ("睡", "打哈欠", "床", "晚安", "疲惫", "犯困"),
+    "cool": ("酷", "帅", "墨镜", "拽", "牛", "厉害", "赞"),
+    "scared": ("怕", "吓", "抖", "慌", "恐怖", "阴森", "诡异"),
+    "tired": ("累", "瘫", "崩溃", "宕机", "脑过载", "呆滞", "冒烟"),
+    "ok": ("点赞", "加油", "棒", "OK", "厉害", "牛"),
+}
 
 # Vision captioning (2026-11-17): Qwen2.5-VL via DashScope, script at
 # C:\dafeiyu-open\caption_image.py (reads dashscope_api_key from
@@ -372,6 +405,8 @@ class WechatPoller:
         # persons.json / chat_summary.json caches: (mtime, data).
         self._persons_cache: tuple[float, dict] | None = None
         self._summary_cache: tuple[float, dict] | None = None
+        # Sticker captions (captions.json): (mtime, {filename: caption}).
+        self._sticker_captions_cache: tuple[float, dict] | None = None
         # Dynamic-gate state: {chat: {"probs": [[ts, p], ...],
         # "replies": [ts, ...]}} (1h window, persisted to disk).
         self._gate_state: dict = self._gate_state_load()
@@ -858,8 +893,33 @@ class WechatPoller:
             + (" [主动]" if proactive else "")
         )
 
-    def _pick_sticker(self) -> str | None:
-        """Pick a random sticker file from the stolen library (or None)."""
+    def _load_sticker_captions(self) -> dict:
+        """captions.json with mtime cache. {} when missing/bad."""
+        try:
+            mtime = os.path.getmtime(STICKER_CAPTIONS_PATH)
+        except OSError:
+            return {}
+        cached = self._sticker_captions_cache
+        if cached and cached[0] == mtime:
+            return cached[1]
+        try:
+            with open(STICKER_CAPTIONS_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            data = data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+        self._sticker_captions_cache = (mtime, data)
+        return data
+
+    def _pick_sticker(self, mood_text: str | None = None) -> str | None:
+        """Pick a sticker file from the stolen library (or None).
+
+        With a mood caption (the trigger sticker's description), prefer
+        a library sticker whose caption shares a mood; ties are picked
+        at random so the same sticker does not always win. No mood
+        overlap (or no captions yet) -> random, so the reply never
+        blocks on matching.
+        """
         try:
             names = [
                 n for n in os.listdir(STICKER_DIR)
@@ -869,13 +929,38 @@ class WechatPoller:
             return None
         if not names:
             return None
+        if mood_text:
+            want = _sticker_moods(mood_text)
+            if want:
+                caps = self._load_sticker_captions()
+                scored = []
+                for n in names:
+                    cap = caps.get(n, "")
+                    if not cap:
+                        continue
+                    # Don't echo the trigger sticker itself back: the
+                    # same image gets the same caption, so an identical
+                    # caption means this IS the sticker that was sent.
+                    if cap.strip() == mood_text.strip():
+                        continue
+                    shared = len(want & _sticker_moods(cap))
+                    if shared:
+                        scored.append((shared, n))
+                if scored:
+                    best = max(s for s, _ in scored)
+                    top = [n for s, n in scored if s == best]
+                    return os.path.join(STICKER_DIR, random.choice(top))
         return os.path.join(STICKER_DIR, random.choice(names))
 
     async def _maybe_sticker_reply(self, item: dict, chat: str) -> bool:
         """MaiBot-style: answer a sticker/image with a stolen sticker.
         Only for group messages whose content is exactly [表情] or [图片].
-        Returns True when a sticker was sent (caller should skip the LLM
-        reply so the bot doesn't double-reply)."""
+        The pick is mood-aware: the trigger sticker is captioned first
+        (only [表情] has a real URL) and a library sticker with a
+        matching mood is preferred; [图片] and caption failures fall
+        back to a random pick. Returns True when a sticker was sent
+        (caller should skip the LLM reply so the bot doesn't
+        double-reply)."""
         text = str(item.get("content") or "").strip()
         if text not in ("[表情]", "[图片]"):
             return False
@@ -885,7 +970,22 @@ class WechatPoller:
             return False
         if random.random() >= STICKER_REPLY_CHANCE:
             return False
-        path = self._pick_sticker()
+        mood_text = None
+        if text == "[表情]":
+            url = self._caption_url(item)
+            if url:
+                try:
+                    mood_text = await asyncio.to_thread(self._caption_sync, url)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[wechat_bridge] 触发表情描述失败: {exc}")
+            if mood_text:
+                # Cache the trigger caption so a later @-question about
+                # this sticker still has it (the sticker reply consumes
+                # the message, so _maybe_caption never runs for it).
+                tmp = dict(item)
+                tmp["content"] = f"[表情：{mood_text}]"
+                self._cache_image_caption(tmp)
+        path = self._pick_sticker(mood_text)
         if not path:
             return False
         ok = await self.client.send_image(chat, path)
@@ -1070,16 +1170,23 @@ class WechatPoller:
         if not url:
             return item
         if not text.startswith("[链接]"):
-            # Inline URL in ordinary text: fetch and cache only.
+            # Inline URL in ordinary text (incl. a quoted link card, whose
+            # URL arrives in media via inbox.py _parse_refermsg): fetch
+            # and cache only; the message text itself is left untouched.
             try:
                 body = await asyncio.to_thread(_fetch_link_sync, url)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[wechat_bridge] 链接抓取异常: {exc}")
                 body = None
+            cached = dict(item)
             if body:
-                cached = dict(item)
                 cached["content"] = f"[链接：{body}]"
-                self._cache_link(cached)
+            else:
+                # Unreadable: cache the failure too, so a later @-question
+                # knows not to guess instead of finding an empty cache.
+                cached["content"] = "[链接（打不开链接内容，不要猜测里面有什么）]"
+            self._cache_link(cached)
+            if body:
                 logger.info(f"[wechat_bridge] 内联链接已抓取: {url[:60]}")
             return item
         title = text[len("[链接]"):].strip()
@@ -1123,7 +1230,7 @@ class WechatPoller:
         text = str(item.get("content") or "")
         now = time.time()
         cached = self._last_link.get(chat)
-        fresh = cached is not None and now - cached[0] < 300
+        fresh = cached is not None and now - cached[0] < LINK_CACHE_TTL_S
         # 问链接的信号：提到链接/这是什么/什么意思，或者刚发过链接
         # （60 秒内）就 @ 提问；或者当前消息本身就带了一个链接
         # （2026-12-03：@ 消息里内联 URL 时也要把刚抓的内容贴进去，

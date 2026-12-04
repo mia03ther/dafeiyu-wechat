@@ -107,9 +107,14 @@ def parse_content(content: str) -> tuple[str, List[Dict[str, Any]]]:
             comment = " ".join(comment.split())
         quoted_part = ""
         if ref_text:
+            # Mark it clearly as quoted content: the model used to treat
+            # the quoted text as the sender's own words. Keep the "[引用"
+            # prefix -- the poller matches on it to skip person-card
+            # injection for quoted messages.
             quoted_part = (
-                f"[引用 {ref_sender}：{ref_text}]" if ref_sender
-                else f"[引用：{ref_text}]"
+                f"[引用 {ref_sender} 的原话：{ref_text}（被引用的消息，不是发送者本人说的）]"
+                if ref_sender
+                else f"[引用：{ref_text}（被引用的消息，不是发送者本人说的）]"
             )
         if comment and quoted_part:
             return f"{comment}\n{quoted_part}", ref_media
