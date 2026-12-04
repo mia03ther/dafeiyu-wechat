@@ -64,7 +64,12 @@ _PARROT_RE = re.compile(r"发了个链接|发了一个链接|分享了个链接|
 # that does not exist ("REACT 表情 80", "REACT 表情 5(5)"). It is
 # always a suffix, so strip it and everything after it; the text
 # before it is usually a fine reply.
-_REACT_RE = re.compile(r"\s*react\s*表情.*$", re.IGNORECASE | re.DOTALL)
+# Model also invents other mood words ("REACT 悠闲(29)", "REACT 开心"),
+# so match REACT + an optional short mood word + optional numbers, at end.
+_REACT_RE = re.compile(
+    r"\s*react\b\s*(?:[\u4e00-\u9fff]{1,4}|[A-Za-z]{1,10})?\s*\d*\s*(\(\d+\))?\s*$",
+    re.IGNORECASE,
+)
 
 
 @register(

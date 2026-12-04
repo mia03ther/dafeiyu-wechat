@@ -27,7 +27,12 @@ MAX_SEGMENTS = 3
 # reply carried "REACT 表情80(80)" with no prompt_audit entry, so the
 # hook never saw it). Clean here so nothing leaky ever reaches WeChat,
 # whichever path generated the reply. Mirrors the patterns in main.py.
-_REACT_RE = re.compile(r"\s*react\s*表情.*$", re.IGNORECASE | re.DOTALL)
+# Model also invents other mood words ("REACT 悠闲(29)", "REACT 开心"),
+# so match REACT + an optional short mood word + optional numbers, at end.
+_REACT_RE = re.compile(
+    r"\s*react\b\s*(?:[\u4e00-\u9fff]{1,4}|[A-Za-z]{1,10})?\s*\d*\s*(\(\d+\))?\s*$",
+    re.IGNORECASE,
+)
 _THINK_TAG_RE = re.compile(r"<(think|thinking|analysis)>.*?</\1>", re.I | re.S)
 _THINK_BRACKET_RE = re.compile(r"⌊.*?⌉", re.S)
 _THINK_HEADING_RE = re.compile(
