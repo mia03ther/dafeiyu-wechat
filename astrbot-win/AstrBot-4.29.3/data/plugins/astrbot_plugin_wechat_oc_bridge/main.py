@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import sys
@@ -21,7 +22,7 @@ if _HERE not in sys.path:
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.provider import LLMResponse
+from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, register
 
 from dfy_wc_bridge.poller import WechatPoller
@@ -70,6 +71,26 @@ _REACT_RE = re.compile(
     r"\s*react\b\s*(?:[\u4e00-\u9fff]{1,4}|[A-Za-z]{1,10})?\s*\d*\s*(\(\d+\))?\s*$",
     re.IGNORECASE,
 )
+# Planner paraphrase wall (MaiBot chat_anlyze, 2026-12-04): before the
+# reply model sees the message, a short Planner call paraphrases the
+# situation in its own words (100-200 chars, NO verbatim quotes). The
+# paraphrase is appended to this call's system_prompt only, never to the
+# message content, so it never enters conversation history (injected
+# message content gets echoed back -- see the 2026-12-02 persona-card
+# incident). The reply model then answers from the paraphrase instead
+# of echoing the raw message. Kill switch: planner_disabled flag file
+# in C:\dafeiyu-open (presence = OFF, no restart).
+_PLANNER_FLAG = r"C:\dafeiyu-open\planner_disabled"
+_PLANNER_SYSTEM = (
+    "你是群聊的观察员。用一段话，约100-200字，描述当前对话局面："
+    "梳理上文核心逻辑，提炼关键事实结论。"
+    "不要原文引用，不要复制任何人的原话；"
+    "不要评价回复价值，不要写回复原因，不要指导如何回复。"
+    "只输出这段转述，不要任何前缀。"
+)
+_PLANNER_TIMEOUT_S = 15.0
+_PLANNER_HISTORY_TURNS = 6
+_PLANNER_MAX_CHARS = 300
 
 
 @register(
@@ -140,3 +161,79 @@ class WechatBridge(Star):
             response.completion_text = text[:_MAX_REPLY_CHARS].rstrip() + "…"
         else:
             response.completion_text = text[:cut].rstrip()
+
+    @filter.on_llm_request()
+    async def _planner_paraphrase(
+        self, event: AstrMessageEvent, req: ProviderRequest
+    ) -> None:
+        """MaiBot Planner paraphrase wall (chat_anlyze).
+
+        Before the reply model sees the message, a short Planner call
+        paraphrases the situation in its own words (100-200 chars, no
+        verbatim quotes). The paraphrase is appended to this call's
+        system_prompt only, so it never enters conversation history.
+        The reply model then answers from the paraphrase instead of
+        echoing the raw message. Any failure degrades silently to a
+        normal reply; the wall must never break the reply path.
+        """
+        umo = event.unified_msg_origin or ""
+        if not umo.startswith("wechatauto:"):
+            return
+        try:
+            if not event.get_group_id():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        if os.path.exists(_PLANNER_FLAG):
+            return
+        prompt = (req.prompt or "").strip()
+        lines = []
+        for ctx in (req.contexts or [])[-_PLANNER_HISTORY_TURNS:]:
+            if not isinstance(ctx, dict):
+                continue
+            if str(ctx.get("role") or "") not in ("user", "assistant"):
+                continue
+            content = ctx.get("content") or ""
+            if isinstance(content, list):
+                content = " ".join(
+                    str(p.get("text") or "") for p in content if isinstance(p, dict)
+                )
+            content = str(content).strip()
+            if content:
+                lines.append(f"{ctx.get('role')}: {content[:200]}")
+        if not prompt and not lines:
+            return
+        situation = "\n".join(lines)
+        if prompt:
+            situation += f"\nuser: {prompt[:500]}"
+        try:
+            provider = await self.context.get_using_provider_async(umo)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[wechat_bridge] Planner 取模型失败: {exc}")
+            return
+        if provider is None:
+            return
+        try:
+            resp = await asyncio.wait_for(
+                provider.text_chat(
+                    prompt=situation,
+                    contexts=[],
+                    system_prompt=_PLANNER_SYSTEM,
+                ),
+                timeout=_PLANNER_TIMEOUT_S,
+            )
+            paraphrase = (resp.completion_text or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[wechat_bridge] Planner 转述失败: {exc}")
+            return
+        if not paraphrase:
+            return
+        if len(paraphrase) > _PLANNER_MAX_CHARS:
+            paraphrase = paraphrase[:_PLANNER_MAX_CHARS]
+        req.system_prompt = (
+            (req.system_prompt or "")
+            + "\n[当前局面转述]\n"
+            + paraphrase
+            + "\n（按转述理解局面，不要逐字引用群友原话。）"
+        )
+        logger.info(f"[wechat_bridge] Planner 转述已附加 ({len(paraphrase)}字)")
