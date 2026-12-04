@@ -223,6 +223,58 @@ class WechatBridge(Star):
         situation = "\n".join(lines)
         if prompt:
             situation += f"\nuser: {prompt[:500]}"
+        # Duplicate target reminder (MaiBot #4): if this message repeats
+        # a question the bot just answered, paste the bot's previous
+        # reply so it does not repeat the same content. Runs before the
+        # Planner call so it applies even if the Planner fails.
+        ctxs = req.contexts or []
+        last_reply = ""
+        last_question = ""
+        for i in range(len(ctxs) - 1, -1, -1):
+            c = ctxs[i]
+            if not isinstance(c, dict) or c.get("role") != "assistant":
+                continue
+            content = c.get("content") or ""
+            if isinstance(content, list):
+                content = " ".join(
+                    str(p.get("text") or "") for p in content if isinstance(p, dict)
+                )
+            last_reply = str(content).strip()
+            for j in range(i - 1, -1, -1):
+                q = ctxs[j]
+                if isinstance(q, dict) and q.get("role") == "user":
+                    qc = q.get("content") or ""
+                    if isinstance(qc, list):
+                        qc = " ".join(
+                            str(p.get("text") or "")
+                            for p in qc
+                            if isinstance(p, dict)
+                        )
+                    last_question = str(qc).strip()
+                    break
+            break
+        if last_reply and last_question and prompt:
+            # Repeat = exact match, containment, or high bigram overlap.
+            drop = set(" \t\n\r，。、！？?.,!;；：:～~@")
+            a = "".join(ch for ch in prompt if ch not in drop)
+            b = "".join(ch for ch in last_question if ch not in drop)
+            similar = False
+            if a and b:
+                if a == b or (len(a) >= 4 and a in b) or (len(b) >= 4 and b in a):
+                    similar = True
+                else:
+                    ba = {a[k:k + 2] for k in range(len(a) - 1)}
+                    bb = {b[k:k + 2] for k in range(len(b) - 1)}
+                    if ba and bb:
+                        similar = len(ba & bb) / len(ba | bb) >= 0.75
+            if similar:
+                req.system_prompt = (
+                    (req.system_prompt or "")
+                    + "\n【注意：你刚回答过类似问题】"
+                    + f"你之前的回复是：{last_reply[:150]}"
+                    + "不要重复相同的内容；如果对方在追问，补充新信息或换一个角度。"
+                )
+                logger.info("[wechat_bridge] 检测到重复问题，已附上之前的回复")
         try:
             provider = await self.context.get_using_provider_async(umo)
         except Exception as exc:  # noqa: BLE001
