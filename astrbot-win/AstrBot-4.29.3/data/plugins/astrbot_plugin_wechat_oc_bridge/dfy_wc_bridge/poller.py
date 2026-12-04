@@ -1405,6 +1405,13 @@ class WechatPoller:
         st["probs"] = [[t, p] for t, p in st.get("probs", [])
                        if now - t <= 3600]
         st["replies"] = [t for t in st.get("replies", []) if now - t <= 3600]
+        # Debt (MaiBot #5): a full quiet hour (no proactive replies in
+        # the window) forgives the debt -- the bot paid it back by
+        # staying silent.
+        if not st["replies"]:
+            st["debt"] = 0
+        else:
+            st.setdefault("debt", 0)
         return st
 
     def _gate_threshold(self, chat: str, now: float) -> tuple[float, float]:
@@ -1467,16 +1474,25 @@ class WechatPoller:
         return True
 
     def _proactive_allowed(self, chat: str, item: dict, pending: int = 1) -> tuple[bool, str]:
-        """Proactive gate (MaiBot P1-1 + P1-2). One roll per batch.
+        """Proactive gate (MaiBot P1-1 + P1-2 + #5). One roll per batch.
 
-        迈阿醚 (and only 迈阿醚): logistic probability + dynamic 1h budget.
+        迈阿醚 (and only 迈阿醚): view frequency + logistic probability
+        + per-round quota ceil(16*frequency) with debt for overruns.
         广外 or kill-switch flag -> the old fixed-table behaviour.
         Returns (allowed, reason): reason in ok/cooldown/throttle/
-        low_p/below_threshold/budget/legacy.
+        low_p/below_threshold/quota/not_viewed/legacy.
         """
         # Old path: 广外, or P1 kill switch.
         if chat != GROUP_MAI or os.path.exists(MAIBOT_P1_FLAG):
             return self._proactive_allowed_legacy(chat, item), "legacy"
+        # View frequency (MaiBot #5): the bot does not read every batch.
+        # With probability (1 - view_freq) it skips this batch entirely
+        # for proactive purposes (@-replies are unaffected).
+        view_freq = float(self.settings.get("proactive_view_freq") or 0.8)
+        if random.random() >= view_freq:
+            self._gate_log({"chat": chat, "p": None, "allowed": False,
+                            "reason": "not_viewed"})
+            return False, "not_viewed"
         now = time.time()
         cooldown = float(self.settings.get("proactive_cooldown_seconds") or 180)
         last = self._last_proactive.get(chat, 0.0)
@@ -1502,12 +1518,20 @@ class WechatPoller:
         old_p = self._content_score(str(item.get("content") or ""))
         threshold, keep = self._gate_threshold(chat, now)
         st = self._gate_prune(chat, now)
-        # Hard hourly budget cap (safety net on top of the soft threshold).
+        # Per-round quota (MaiBot #5): ceil(16 * frequency) proactive
+        # replies per rolling hour, reduced by any outstanding debt.
+        # At/over quota the bot may still answer a must-reply moment
+        # (p >= 0.9) by borrowing -- that reply adds 1 to the debt.
         freq = float(self.settings.get("proactive_chance") or 0.35)
-        if len(st["replies"]) >= max(3, int(freq * 30)):
+        quota = math.ceil(16 * freq)
+        debt = int(st.get("debt") or 0)
+        eff_quota = max(0, quota - debt)
+        over_quota = len(st["replies"]) >= eff_quota
+        if over_quota and p < 0.9:
             self._gate_log({"chat": chat, "p": round(p, 3),
-                            "allowed": False, "reason": "budget"})
-            return False, "budget"
+                            "allowed": False, "reason": "quota",
+                            "quota": eff_quota, "debt": debt})
+            return False, "quota"
         st["probs"].append([now, p])
         roll_p = p * 0.25 if len(times) >= max_per else p
         allowed = False
@@ -1523,11 +1547,16 @@ class WechatPoller:
             self._last_proactive[chat] = now
             times.append(now)
             st["replies"].append(now)
+            if over_quota:
+                # Borrowed against the quota: this reply adds 1 debt,
+                # repaid by staying quiet (a full quiet hour clears it).
+                st["debt"] = int(st.get("debt") or 0) + 1
         self._gate_state_save()
         self._gate_log({
             "chat": chat, "p": round(p, 3), "old_p": round(old_p, 3),
             "threshold": round(threshold, 3), "keep_ratio": round(keep, 2),
             "allowed": allowed, "reason": reason,
+            "quota": eff_quota, "debt": int(st.get("debt") or 0),
             "features": feats, "text": str(item.get("content") or "")[:30],
         })
         return allowed, reason
