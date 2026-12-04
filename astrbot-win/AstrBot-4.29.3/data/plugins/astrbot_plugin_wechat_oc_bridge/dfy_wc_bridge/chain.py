@@ -94,6 +94,11 @@ async def send_chain(
     text = _THINK_BRACKET_RE.sub("", text)
     text = _THINK_HEADING_RE.sub("", text)
     text = _REACT_RE.sub("", text).strip()
+    # Drop a trailing dangling comma: the model often trails off with
+    # "…嘛，" and a reply ending in "，" reads as an unfinished sentence.
+    # Proactive replies bypass the hook's truncation, so this is the only
+    # place that can catch it for every outgoing reply.
+    text = text.rstrip("，、").strip()
     if not text:
         # Only thinking / only a hallucinated suffix: send nothing.
         return
