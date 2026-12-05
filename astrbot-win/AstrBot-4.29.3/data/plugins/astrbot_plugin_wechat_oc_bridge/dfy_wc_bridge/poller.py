@@ -360,6 +360,21 @@ def _fetch_link_sync(url: str) -> str | None:
     text = " ".join(text.split())
     if len(text) < 20:
         return None
+    # WeChat internal links (e.g. "Group Chat History: Favorites") are
+    # not real web pages: the fetch "succeeds" but the body is only an
+    # error notice ("Unable to view details ... requires WeChat 5.3 or
+    # later"). Treating that as readable content makes the bot parrot
+    # the error ("version too low") over and over. Treat it as
+    # unreadable instead so the existing "打不开" path handles it.
+    low = text.lower()
+    if any(m in low for m in (
+            "unable to view details",
+            "requires wechat",
+            "wechat 5.3 or later",
+            "版本太低",
+            "请升级微信",
+    )):
+        return None
     return text[:LINK_FETCH_MAX_CHARS]
 
 
