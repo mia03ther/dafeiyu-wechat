@@ -1011,6 +1011,24 @@ class WechatPoller:
                 tmp = dict(item)
                 tmp["content"] = f"[表情：{mood_text}]"
                 self._cache_image_caption(tmp)
+        if text == "[图片]":
+            # Same caching for regular photos (2026-12-05): a sticker
+            # reply consumes the message, so _maybe_caption never runs
+            # for it and a later @-question about the photo finds no
+            # caption — it then screenshots the window, where the sticker
+            # just sent is the most prominent image, and the bot ends up
+            # describing the wrong picture. Caption it here, BEFORE the
+            # sticker goes out, while this photo is still the latest
+            # image in the window.
+            try:
+                desc = await asyncio.to_thread(self._caption_sync, None)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[wechat_bridge] 图片描述失败: {exc}")
+                desc = None
+            if desc:
+                tmp = dict(item)
+                tmp["content"] = f"[图片：{desc}]"
+                self._cache_image_caption(tmp)
         path = self._pick_sticker(mood_text)
         if not path:
             return False
