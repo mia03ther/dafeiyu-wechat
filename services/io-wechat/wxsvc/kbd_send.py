@@ -907,6 +907,33 @@ def _verify_input_box(text: str) -> bool:
     return norm(got) == norm(text)
 
 
+def _input_box_is_empty(hwnd: int | None) -> bool:
+    """True when the message input box is currently empty.
+
+    Empties the clipboard, Ctrl+A / Ctrl+C in the (focused) input box,
+    reads the clipboard back. Empty means the last Enter actually
+    consumed the text (message left the box). Non-empty means Enter did
+    not land and the text is still sitting there -- the send did NOT
+    happen and the caller must NOT report kbd-sent.
+    """
+    try:
+        import win32clipboard
+        win32clipboard.OpenClipboard()
+        try:
+            win32clipboard.EmptyClipboard()
+        finally:
+            win32clipboard.CloseClipboard()
+    except Exception:
+        pass
+    _input_click(hwnd)
+    time.sleep(0.3)
+    _hotkey(win32con.VK_CONTROL, ord("A"))
+    _hotkey(win32con.VK_CONTROL, ord("C"))
+    time.sleep(0.3)
+    got = _read_clipboard()
+    return not (got or "").strip()
+
+
 def _open_group_coords(group_name: str, hwnd: int) -> bool:
     """Open the group by COORDINATES, no UIA needed (2026-11-16).
 
@@ -1272,8 +1299,32 @@ def kbd_send_group(group_name: str, text: str, keep_newlines: bool = False) -> s
             "kbd_send: pasted text did not land in the input box "
             "(wrong click or wrong chat open); aborting, NOT sent"
         )
-    _key(win32con.VK_RETURN)
-    time.sleep(1.0)
+    # Delivery check (2026-12-05): pressing Enter does not guarantee the
+    # message left the input box -- a lost focus / hung UI can swallow
+    # the keypress and the text just sits there while we report
+    # kbd-sent (proven 2026-12-05: log said kbd-sent, message never
+    # appeared in the group). The box must be empty now; if it is not,
+    # re-click to focus and press Enter again (text is already in the
+    # box, no re-paste needed). If it still fails, clear the stale text
+    # and raise so the caller retries / reports failure instead of a
+    # false kbd-sent.
+    delivered = False
+    for _attempt in (1, 2):
+        _key(win32con.VK_RETURN)
+        time.sleep(1.0)
+        if _input_box_is_empty(hwnd):
+            delivered = True
+            break
+        log(f"kbd_send: input box not empty after Enter (attempt {_attempt}) for {group_name}")
+        _input_click(hwnd)
+        time.sleep(0.5)
+    if not delivered:
+        _input_click(hwnd)
+        _hotkey(win32con.VK_CONTROL, ord("A"))
+        _key(win32con.VK_DELETE)
+        raise RuntimeError(
+            "kbd_send: message still in input box after Enter; not sent"
+        )
     log("kbd_send: sent to group:", group_name)
     return "kbd-sent"
 
@@ -1366,8 +1417,28 @@ def kbd_send_dm(contact_name: str, text: str, keep_newlines: bool = False) -> st
             "kbd_send: pasted text did not land in the input box "
             "(wrong click or wrong chat open); aborting, NOT sent"
         )
-    _key(win32con.VK_RETURN)
-    time.sleep(1.0)
+    # Delivery check (2026-12-05): same as kbd_send_group -- pressing
+    # Enter does not guarantee the message left the input box. The box
+    # must be empty now; if it is not, re-click and press Enter again.
+    # If it still fails, clear the stale text and raise instead of a
+    # false kbd-sent.
+    delivered = False
+    for _attempt in (1, 2):
+        _key(win32con.VK_RETURN)
+        time.sleep(1.0)
+        if _input_box_is_empty(hwnd):
+            delivered = True
+            break
+        log(f"kbd_send: input box not empty after Enter (attempt {_attempt}) for DM {contact_name}")
+        _input_click(hwnd)
+        time.sleep(0.5)
+    if not delivered:
+        _input_click(hwnd)
+        _hotkey(win32con.VK_CONTROL, ord("A"))
+        _key(win32con.VK_DELETE)
+        raise RuntimeError(
+            "kbd_send: message still in input box after Enter; not sent"
+        )
     log("kbd_send: sent to DM:", contact_name)
     return "kbd-sent"
 
