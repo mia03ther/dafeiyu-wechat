@@ -70,7 +70,7 @@ def call_vl(data_url, prompt):
                 {"type": "text", "text": prompt},
             ],
         }],
-        "max_tokens": 120,
+        "max_tokens": 300,
     }
     req = urllib.request.Request(
         DASHSCOPE_URL,
@@ -83,7 +83,8 @@ def call_vl(data_url, prompt):
 
 def caption(path_or_url):
     data_url = image_to_data_url(path_or_url)
-    return call_vl(data_url, "用一句话中文描述这张图里有什么、什么氛围，不要客套话。")
+    return call_vl(data_url, "用中文描述这张图：先一句话说画面里有什么、什么氛围；"
+                   "如果图里有文字，把文字内容原样写出来，不要漏掉标题和关键句子，不要客套话。")
 
 def take_screenshot():
     """Capture the primary screen to a temp PNG, return its path or None."""
@@ -103,8 +104,10 @@ def caption_screenshot():
     data_url = image_to_data_url(path)
     return call_vl(
         data_url,
-        "这是一张微信聊天窗口的截图。请描述截图里最新出现的那张图片或照片的内容，"
-        "用一句话中文，只描述图片本身，不要描述聊天界面、文字、头像或表情符号。",
+        "这是一张微信聊天窗口的截图。请描述截图里最新出现的那张图片或照片的内容："
+        "先一句话说画面里有什么；如果图片里有文字，把文字内容原样写出来，"
+        "不要漏掉标题和关键句子。不要描述聊天界面本身（用户名、时间、其他消息、"
+        "头像、表情符号），只关注那张图片。",
     )
 
 if __name__ == "__main__":
