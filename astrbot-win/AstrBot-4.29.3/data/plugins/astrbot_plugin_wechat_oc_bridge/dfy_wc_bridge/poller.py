@@ -243,6 +243,50 @@ STICKER_MOODS = {
 CAPTION_SCRIPT = r"C:\dafeiyu-open\caption_image.py"
 CAPTION_TIMEOUT_S = 30
 
+# Screenshot caption guard (2026-12-07): only screenshot the WeChat window
+# when the send path has REALLY opened the target conversation recently.
+# 2026-12-07 10:10: the window was sitting on the chat list (no conversation
+# open); Qwen described the bottom list row ("2026喜力®…电音Live") as a
+# poster and the fake caption reached DeepSeek. kbd_send records every real
+# open in last_open_chat.json (name + ts) and trusts it for 60 s; reuse the
+# same evidence and the same window here. Stale / wrong-chat record means
+# the screen is unverified: skip the screenshot entirely (no caption),
+# never describe a screen we have not verified.
+LAST_OPEN_CHAT_PATH = r"C:\dafeiyu-open\last_open_chat.json"
+LAST_OPEN_MAX_AGE_S = 60.0
+
+
+def _chat_name_matches(a: str, b: str) -> bool:
+    """True when two chat names refer to the same chat (exact or prefix).
+
+    Same rule as kbd_send._name_matches: the open record has
+    '迈阿醚TML后台' but WeChat's real group name is '迈阿醚TML后台🔞' --
+    the two can differ by a trailing emoji/suffix depending on which
+    path resolved the name.
+    """
+    if not a or not b:
+        return False
+    return a == b or a.startswith(b) or b.startswith(a)
+
+
+def _target_chat_is_open(chat_name: str) -> bool:
+    """True only when last_open_chat.json proves the target conversation
+    is open right now: the record exists, is < 60 s old, and names the
+    target group. Anything else -> False (do not screenshot).
+    """
+    try:
+        with open(LAST_OPEN_CHAT_PATH, "r", encoding="utf-8") as f:
+            rec = json.load(f)
+    except Exception:
+        return False
+    try:
+        ts = float(rec.get("ts") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not ts or time.time() - ts > LAST_OPEN_MAX_AGE_S:
+        return False
+    return _chat_name_matches(str(rec.get("name") or "").strip(), (chat_name or "").strip())
+
 # Hard whitelist (2026-11-16 fix): the ONLY groups the bot may reply in.
 # Hardcoded on purpose -- does NOT depend on settings/config loading, so a
 # config-load bug can never open the bot to every group again.
@@ -1021,7 +1065,9 @@ class WechatPoller:
             # sticker goes out, while this photo is still the latest
             # image in the window.
             try:
-                desc = await asyncio.to_thread(self._caption_sync, None)
+                desc = await asyncio.to_thread(
+                    self._caption_sync, None, str(item.get("chat") or "")
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[wechat_bridge] 图片描述失败: {exc}")
                 desc = None
@@ -1056,18 +1102,35 @@ class WechatPoller:
                 return url
         return ""
 
-    def _caption_sync(self, url: str | None) -> str | None:
+    def _caption_sync(self, url: str | None, chat_name: str = "") -> str | None:
         """Blocking vision call (runs in a worker thread). None on any failure.
 
         Args:
             url: Downloadable image URL, or None to screenshot the WeChat
                 window instead (regular [图片] photos have no URL).
+            chat_name: Display name of the group the image came from.
+                Screenshot mode only: the window is only screenshotted
+                when last_open_chat.json proves this conversation is open
+                right now (see _target_chat_is_open); the name is also
+                passed to the vision script so it can refuse a screenshot
+                whose title bar shows a different conversation.
         """
+        if url is None and not _target_chat_is_open(chat_name):
+            logger.info(
+                "[wechat_bridge] 截屏认图跳过：目标对话未确认打开 "
+                "(last_open_chat 记录不新鲜或不是该群)"
+            )
+            return None
         try:
             env = dict(os.environ)
             env["PYTHONUTF8"] = "1"
             cmd = [sys.executable, CAPTION_SCRIPT]
-            cmd.append("--screenshot" if url is None else url)
+            if url is None:
+                cmd.append("--screenshot")
+                if chat_name:
+                    cmd += ["--expect-title", chat_name]
+            else:
+                cmd.append(url)
             proc = subprocess.run(
                 cmd,
                 capture_output=True, timeout=CAPTION_TIMEOUT_S, env=env,
@@ -1109,7 +1172,9 @@ class WechatPoller:
         if not desc:
             # Screenshot fallback: the image is visible in the WeChat window.
             try:
-                desc = await asyncio.to_thread(self._caption_sync, None)
+                desc = await asyncio.to_thread(
+                    self._caption_sync, None, str(item.get("chat") or "")
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"[wechat_bridge] screenshot caption failed: {exc}")
         if not desc:
@@ -1160,7 +1225,9 @@ class WechatPoller:
             return item
         # 没缓存（比如图片被表情包回敬吃掉了，没走描述）：当场截屏看一次。
         try:
-            desc = await asyncio.to_thread(self._caption_sync, None)
+            desc = await asyncio.to_thread(
+                self._caption_sync, None, str(item.get("chat") or "")
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[wechat_bridge] 问图补截屏失败: {exc}")
             return item

@@ -16,7 +16,7 @@ screenshotting the WeChat window and asking Qwen3-VL to describe the
 image visible in the screenshot.
 Usage:
   python3 caption_image.py <image_path_or_url>
-  python3 caption_image.py --screenshot
+  python3 caption_image.py --screenshot [--expect-title <group name>]
 """
 import base64
 import json
@@ -97,25 +97,52 @@ def take_screenshot():
     img.save(path, "PNG")
     return path
 
-def caption_screenshot():
+def caption_screenshot(expected_title=""):
+    """Describe the latest image in a screenshot of the WeChat window.
+
+    expected_title: display name of the conversation the image should
+    come from. When given, first check the title bar at the top of the
+    chat window: if no conversation is open (only the chat list) or the
+    title is a different conversation, return VISION_WRONG_CHAT and
+    describe nothing -- the caller treats any VISION_* as "no caption".
+    (2026-12-07: the window was on the chat list and Qwen described a
+    list row as a poster.)
+    """
     path = take_screenshot()
     if not path:
         return "VISION_NO_PIL: Pillow not available for screenshots"
     data_url = image_to_data_url(path)
-    return call_vl(
-        data_url,
+    prompt = (
         "这是一张微信聊天窗口的截图。聊天记录里可能有多张图片，"
         "请只描述最下方、最新一条消息里的那张图片或照片：先一句话说画面里有什么；"
         "如果图片里有文字，把文字内容原样写出来，不要漏掉标题和关键句子。"
         "不要描述聊天界面本身（用户名、时间、其他消息、头像、表情符号），"
-        "也不要描述上面较早的图片，只关注最下面那一张。",
+        "也不要描述上面较早的图片，只关注最下面那一张。"
     )
+    if expected_title:
+        prompt = (
+            "这是一张微信聊天窗口的截图。先看窗口顶部对话标题栏里的对话名："
+            "如果没有打开任何对话（只显示群聊列表），或者标题栏的名字不是"
+            f"「{expected_title}」（看不清标题栏时也算不是），"
+            "只输出 VISION_WRONG_CHAT，不要输出其他内容。"
+            "如果标题栏正是这个对话，再描述聊天记录里最下方、最新一条消息里的"
+            "那张图片或照片：先一句话说画面里有什么；如果图片里有文字，把文字"
+            "内容原样写出来，不要漏掉标题和关键句子。不要描述聊天界面本身"
+            "（用户名、时间、其他消息、头像、表情符号），也不要描述上面较早的"
+            "图片，只关注最下面那一张。"
+        )
+    return call_vl(data_url, prompt)
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("usage: caption_image.py <image_path_or_url> | --screenshot")
+        print("usage: caption_image.py <image_path_or_url> | --screenshot [--expect-title NAME]")
         sys.exit(2)
     if sys.argv[1] == "--screenshot":
-        print(caption_screenshot())
+        title = ""
+        if "--expect-title" in sys.argv:
+            i = sys.argv.index("--expect-title")
+            if i + 1 < len(sys.argv):
+                title = sys.argv[i + 1]
+        print(caption_screenshot(title))
     else:
         print(caption(sys.argv[1]))
