@@ -614,12 +614,18 @@ def _short_name(group_name: str) -> str:
 #   * Any doubt (missing/corrupt record, stale, UIA unreadable or
 #     collapsed, wrong chat kind) -> old search flow. Never guess.
 # Residual risk: the user manually clicks a different group within the
-# 60 s window after a real open; the next send to the old group would
+# window after a real open; the next send to the old group would
 # skip the search and land in the newly opened group. Kill switch:
 # create C:\dafeiyu-open\skip_search_disabled to force the old flow.
+# 2026-12-07: the window narrowed 60 s -> 10 s after a real incident
+# (11:46 correction reported kbd-sent but never appeared in the group;
+# the record was 20 s old and the open chat had moved on). Even 10 s
+# is a heuristic, so kbd_send_group/dm also read back the chat message
+# list after Enter and refuse to report kbd-sent unless the sent text
+# is actually visible there (see _sent_text_in_chat).
 LAST_OPEN_PATH = r"C:\dafeiyu-open\last_open_chat.json"
 SKIP_SEARCH_FLAG = r"C:\dafeiyu-open\skip_search_disabled"
-SKIP_MAX_AGE_S = 60.0
+SKIP_MAX_AGE_S = 10.0
 
 
 def _record_opened_chat(group_name: str) -> None:
@@ -932,6 +938,94 @@ def _input_box_is_empty(hwnd: int | None) -> bool:
     time.sleep(0.3)
     got = _read_clipboard()
     return not (got or "").strip()
+
+
+def _sent_text_in_chat(text: str, hwnd: int | None) -> bool | None:
+    """True when `text` is visible in the open chat's message list.
+
+    Scans the UIA tree for mmui::ChatTextItemView controls (each carries
+    its bubble text as Name) and checks whether any contains the sent
+    text (whitespace-normalized; first 40 chars as the needle so a
+    long message still matches if the UI truncates it).
+    Returns None when the tree cannot be read at all (UIA collapsed) --
+    the caller then falls back to the input-box-empty evidence instead
+    of failing a send it cannot verify. False means the tree WAS
+    readable and the text is NOT there: the message did not land in
+    this chat (wrong chat open, or Enter swallowed), and the caller
+    must NOT report kbd-sent.
+    Added 2026-12-07 after a correction reported kbd-sent at 11:46
+    but never appeared in the group (stale skip-search record).
+    """
+    if not hwnd or not (text or "").strip():
+        return None
+    try:
+        import re as _re
+        import uiautomation as auto  # type: ignore
+    except Exception:
+        return None
+    norm = lambda s: _re.sub(r"\s+", " ", (s or "")).strip()
+    needle = norm(text)[:40]
+    if not needle:
+        return None
+    try:
+        root = auto.ControlFromHandle(hwnd)
+    except Exception:
+        return None
+    found = {"hit": False, "readable": False}
+
+    def _walk(ctrl, depth=0):
+        if depth > 20 or found["hit"]:
+            return
+        try:
+            cls = ctrl.ClassName or ""
+            name = ctrl.Name or ""
+        except Exception:
+            return
+        if cls == "mmui::ChatTextItemView":
+            found["readable"] = True
+            if needle in norm(name):
+                found["hit"] = True
+                return
+        try:
+            children = ctrl.GetChildren()
+        except Exception:
+            children = []
+        for ch in children:
+            _walk(ch, depth + 1)
+            if found["hit"]:
+                return
+
+    try:
+        _walk(root)
+    except Exception:
+        return None
+    if not found["readable"]:
+        return None
+    return found["hit"]
+
+
+def _verify_sent_in_chat(text: str, hwnd: int | None, target: str) -> None:
+    """Poll the chat message list until `text` shows up (or give up).
+
+    Called after Enter emptied the input box. Raises RuntimeError
+    when the list is readable and the text never appears -- the
+    message did not land in this chat, so reporting kbd-sent would
+    be a lie. When the list itself is unreadable (UIA collapsed),
+    logs a warning and accepts the box-empty evidence (best effort).
+    """
+    for _attempt in range(6):
+        res = _sent_text_in_chat(text, hwnd)
+        if res is True:
+            return
+        if res is False:
+            time.sleep(1.0)
+            continue
+        log("kbd_send: chat list unreadable, accepting box-empty evidence for", target)
+        return
+    raise RuntimeError(
+        "kbd_send: sent text not found in chat message list after Enter "
+        f"(target {target}); not reporting kbd-sent"
+    )
 
 
 def _open_group_coords(group_name: str, hwnd: int) -> bool:
@@ -1325,6 +1419,11 @@ def kbd_send_group(group_name: str, text: str, keep_newlines: bool = False) -> s
         raise RuntimeError(
             "kbd_send: message still in input box after Enter; not sent"
         )
+    # Read-back (2026-12-07): an empty input box only proves the text
+    # left the box, not that it reached THIS group -- a stale skip
+    # can send it to another chat while we report kbd-sent. The sent
+    # text must actually show up in the open chat's message list.
+    _verify_sent_in_chat(text, hwnd, group_name)
     log("kbd_send: sent to group:", group_name)
     return "kbd-sent"
 
@@ -1439,6 +1538,9 @@ def kbd_send_dm(contact_name: str, text: str, keep_newlines: bool = False) -> st
         raise RuntimeError(
             "kbd_send: message still in input box after Enter; not sent"
         )
+    # Read-back (2026-12-07): same as kbd_send_group -- an empty box
+    # does not prove the text reached this chat.
+    _verify_sent_in_chat(text, hwnd, contact_name)
     log("kbd_send: sent to DM:", contact_name)
     return "kbd-sent"
 
