@@ -38,6 +38,13 @@ if __package__:
 # 会话记忆是「读全文-追加-写回」，多路主动发言并发时串一下，避免互相覆盖
 _MEM_WRITE_LOCK = asyncio.Lock()
 
+# 主动发送白名单（2026-12-07）：只允许往白名单群主动发消息。
+# 2026-12-04 已撤出广外AI共创，但 human_sim 的定时插话/冷场话头不走
+# poller 的白名单，12/5–12/7 仍往广外发了 5 条闲聊。所有主动发送都收口
+# 到 _send，在这里拦一次就全拦住了。私聊不受影响。
+# 与 dfy_wc_bridge/poller.py 的 ALLOWED_GROUP_UIDS 保持一致，改白名单两处一起改。
+ALLOWED_GROUP_UIDS = {"54306443862@chatroom"}
+
 
 def _emoji_like_error(resp) -> str:
     """NapCat 会返回 retcode=0 但 data.result!=0，必须看 errMsg 才知道是否真贴上。"""
@@ -66,6 +73,13 @@ class SendMixin:
         一旦有第二个连接（测试桥/多账号）就 ApiNotAvailable——自主回话会全静默。
         返回 True=发出去了，False=两条通道都失败。
         """
+        # 白名单：非白名单群的主动发送直接丢弃（见文件头 ALLOWED_GROUP_UIDS）。
+        # 群 id 取 umo 最后一段（wechatauto:GroupMessage:<id>）。
+        if ":GroupMessage:" in umo or umo.rsplit(":", 1)[-1].endswith("@chatroom"):
+            gid = umo.rsplit(":", 1)[-1]
+            if gid not in ALLOWED_GROUP_UIDS:
+                logger.info(f"[human_sim] 非白名单群，丢弃主动发送（{gid}）")
+                return False
         # 群禁言期间所有主动发言直接丢弃（/解禁 之前保持安静）
         if ":GroupMessage:" in umo and self._is_muted(umo):
             logger.info(f"[human_sim] 群禁言中，丢弃发送（{umo.rsplit(':', 1)[-1]}）")
