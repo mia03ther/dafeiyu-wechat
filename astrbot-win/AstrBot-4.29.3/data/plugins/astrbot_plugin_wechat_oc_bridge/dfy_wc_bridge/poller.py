@@ -304,7 +304,7 @@ FILLERS = {
 def _websearch_looks_like_question(text: str) -> bool:
     """True when an @-message looks like a question worth searching for."""
     t = re.sub(r"@\S+", "", str(text or "")).strip()
-    if not t or t in ("[表情]", "[图片]"):
+    if not t or t in ("[表情]", "[图片]", "[视频]"):
         return False
     if "?" in t or "？" in t:
         return True
@@ -716,10 +716,15 @@ class WechatPoller:
         # reply gets a one-sentence description when a real image URL is
         # available, so DeepSeek can react to what it actually sees.
         # Any failure falls back silently to the plain tag.
+        # [视频] (2026-12-09): a bare video is the same kind of
+        # non-text message -- it must never reach the LLM as a bare
+        # "[视频]" tag, which DeepSeek reads as an empty message
+        # ("这条是空消息呀"). It gets marked unseen, cached for later
+        # @-questions, and dropped silently like a bare image.
         text_before = str(item.get("content") or "").strip()
         is_bare_media = (
             str(item.get("chat_type") or "") == "group"
-            and text_before in ("[图片]", "[表情]")
+            and text_before in ("[图片]", "[表情]", "[视频]")
         )
         item = await self._maybe_caption(item)
         if is_bare_media:
@@ -1155,12 +1160,22 @@ class WechatPoller:
         string to the LLM. Regular [图片] photos have no downloadable URL,
         so they fall back to screenshotting the WeChat window; if both
         vision paths fail, a [图片] is marked as unseen so the LLM does
-        not invent its contents.
+        not invent its contents. A [视频] has no vision path at all (the
+        image model cannot watch a video), so it is always marked unseen
+        and cached -- the LLM must never receive a bare "[视频]" tag,
+        which it reads as an empty message (2026-12-09: a Gemini demo
+        video got "这条是空消息呀").
         """
         text = str(item.get("content") or "").strip()
-        if text not in ("[图片]", "[表情]"):
+        if text not in ("[图片]", "[表情]", "[视频]"):
             return item
         if str(item.get("chat_type") or "") != "group":
+            return item
+        if text == "[视频]":
+            item = dict(item)
+            item["content"] = "[视频：我看不到这个视频的内容，不要猜测视频里有什么]"
+            self._cache_image_caption(item)
+            logger.info("[wechat_bridge] video unseen, marked as such")
             return item
         url = self._caption_url(item)
         desc = None
