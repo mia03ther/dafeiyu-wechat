@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
 from astrbot.api.message_components import At, Plain
 from astrbot.api.platform import (
@@ -17,6 +18,16 @@ from .chain import send_chain
 from .io_client import IoWechatClient
 from .adapter import PLATFORM
 
+# Drop stale group replies (2026-12-11): the LLM pipeline takes ~25-60s
+# per reply and events queue up behind it, so a reply can land minutes
+# after the message it answers. In a fast group chat that reads as
+# flooding ("slow replies catching up on old messages"). If the original
+# message is older than this when the reply is ready, drop it instead of
+# sending it. 180s leaves headroom for normal LLM latency (~35s) while
+# cutting the backlog tail. Group only; DMs are 1:1 and a late reply is
+# still wanted there.
+STALE_REPLY_MAX_AGE_S = 180
+
 
 class WechatAutoEvent(AstrMessageEvent):
     """把流水线的 event.send() 落成 io-wechat 的 /send。"""
@@ -27,6 +38,25 @@ class WechatAutoEvent(AstrMessageEvent):
 
     async def send(self, message: MessageChain) -> None:
         await super().send(message)
+        # Stale-reply drop: don't send a group reply whose original
+        # message is already minutes old -- the conversation moved on and
+        # the reply would only add to the flood. The original message's
+        # Unix ts rides on raw_message (set in build_event).
+        if str(self.session_id or "").endswith("@chatroom"):
+            raw = getattr(self.message_obj, "raw_message", None) or {}
+            ts = raw.get("ts")
+            age = 0.0
+            if ts:
+                try:
+                    age = time.time() - float(ts)
+                except (TypeError, ValueError):
+                    age = 0.0
+            if age > STALE_REPLY_MAX_AGE_S:
+                logger.warning(
+                    f"[wechat_bridge] 丢弃过期群回复 {age:.0f}s "
+                    f"{self.session_id}"
+                )
+                return
         await send_chain(self._client, self.session_id, message)
 
 
