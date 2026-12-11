@@ -171,6 +171,11 @@ BUSY_LINES = [
 BUSY_CHANCE = 0.2
 BUSY_COOLDOWN_S = 600.0
 
+# Owner bypass cooldown (2026-12-11): the owner bypass replies to every
+# owner message, so when the owner chats fast the bot floods the group.
+# Minimum gap between two bypass replies in the same chat.
+OWNER_BYPASS_COOLDOWN_S = 300.0
+
 # Long-term memory (P2-4/P3-1-lite): past-reference trigger words, and
 # retention = strength * 2^(-hours/24); <=0.1 frozen and never injected.
 PAST_WORDS = ("上次", "之前", "昨天", "上周", "前天", "还记得", "那天", "上次说")
@@ -435,6 +440,12 @@ class WechatPoller:
         # Proactive mode: last time we let the bot chime in on its own,
         # per chat. Prevents the bot from replying to every single message.
         self._last_proactive: dict[str, float] = {}
+        # Owner bypass cooldown (2026-12-11): the owner bypass replies to
+        # every owner message, so when the owner chats fast the bot floods
+        # the group with a reply per message. Last bypass reply per chat;
+        # inside the cooldown the owner goes through the gate like anyone
+        # else. @-mentions are unaffected (they always reply).
+        self._last_owner_bypass: dict[str, float] = {}
         # Self-throttle: proactive reply timestamps per chat (last 10 min).
         self._proactive_times: dict[str, deque[float]] = {}
         # Debounce batches, keyed by chat_uid. Each batch:
@@ -896,8 +907,18 @@ class WechatPoller:
             # "never replies to me". The owner always gets a reply;
             # debounce batching keeps a burst to one reply, and the hook
             # keeps it to one short sentence.
+            # Cooldown (2026-12-11): an unconditional bypass replies to
+            # every owner message, so when the owner chats fast the bot
+            # floods the group (15:39-15:48: 13 owner messages -> 13
+            # replies). Inside the cooldown the owner goes through the
+            # gate like anyone else; @-mentions are unaffected (they
+            # always reply via the has_mention path, not here).
             root = self._root_user_wxid()
-            if root and str(merged.get("sender_uid") or "").strip() == root:
+            now = time.time()
+            if (root and str(merged.get("sender_uid") or "").strip() == root
+                    and now - self._last_owner_bypass.get(chat, 0.0)
+                    >= OWNER_BYPASS_COOLDOWN_S):
+                self._last_owner_bypass[chat] = now
                 proactive = True
             else:
                 # One proactive roll per batch, using the combined text.
