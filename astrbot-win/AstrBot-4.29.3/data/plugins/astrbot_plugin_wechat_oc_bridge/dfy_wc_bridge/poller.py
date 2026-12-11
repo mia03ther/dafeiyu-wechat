@@ -248,49 +248,16 @@ STICKER_MOODS = {
 CAPTION_SCRIPT = r"C:\dafeiyu-open\caption_image.py"
 CAPTION_TIMEOUT_S = 30
 
-# Screenshot caption guard (2026-12-07): only screenshot the WeChat window
-# when the send path has REALLY opened the target conversation recently.
-# 2026-12-07 10:10: the window was sitting on the chat list (no conversation
+# Screenshot caption safety (2026-12-07, guard revised 2026-12-11):
+# 2026-12-07 10:10 the window was sitting on the chat list (no conversation
 # open); Qwen described the bottom list row ("2026喜力®…电音Live") as a
-# poster and the fake caption reached DeepSeek. kbd_send records every real
-# open in last_open_chat.json (name + ts) and trusts it for 60 s; reuse the
-# same evidence and the same window here. Stale / wrong-chat record means
-# the screen is unverified: skip the screenshot entirely (no caption),
-# never describe a screen we have not verified.
-LAST_OPEN_CHAT_PATH = r"C:\dafeiyu-open\last_open_chat.json"
-LAST_OPEN_MAX_AGE_S = 60.0
-
-
-def _chat_name_matches(a: str, b: str) -> bool:
-    """True when two chat names refer to the same chat (exact or prefix).
-
-    Same rule as kbd_send._name_matches: the open record has
-    '迈阿醚TML后台' but WeChat's real group name is '迈阿醚TML后台🔞' --
-    the two can differ by a trailing emoji/suffix depending on which
-    path resolved the name.
-    """
-    if not a or not b:
-        return False
-    return a == b or a.startswith(b) or b.startswith(a)
-
-
-def _target_chat_is_open(chat_name: str) -> bool:
-    """True only when last_open_chat.json proves the target conversation
-    is open right now: the record exists, is < 60 s old, and names the
-    target group. Anything else -> False (do not screenshot).
-    """
-    try:
-        with open(LAST_OPEN_CHAT_PATH, "r", encoding="utf-8") as f:
-            rec = json.load(f)
-    except Exception:
-        return False
-    try:
-        ts = float(rec.get("ts") or 0)
-    except (TypeError, ValueError):
-        return False
-    if not ts or time.time() - ts > LAST_OPEN_MAX_AGE_S:
-        return False
-    return _chat_name_matches(str(rec.get("name") or "").strip(), (chat_name or "").strip())
+# poster and the fake caption reached DeepSeek. The first fix gated
+# screenshots on last_open_chat.json being < 60 s old, but that blocked
+# almost every caption: the bot is idle > 60 s most of the time even
+# though the window stays on the group, so the record age never reflected
+# the real window state. Now the vision script itself verifies the title
+# bar (--expect-title, VISION_WRONG_CHAT) and that reads the actual
+# window, so no age gate is needed here.
 
 # Hard whitelist (2026-11-16 fix): the ONLY groups the bot may reply in.
 # Hardcoded on purpose -- does NOT depend on settings/config loading, so a
@@ -1135,18 +1102,17 @@ class WechatPoller:
             url: Downloadable image URL, or None to screenshot the WeChat
                 window instead (regular [图片] photos have no URL).
             chat_name: Display name of the group the image came from.
-                Screenshot mode only: the window is only screenshotted
-                when last_open_chat.json proves this conversation is open
-                right now (see _target_chat_is_open); the name is also
-                passed to the vision script so it can refuse a screenshot
-                whose title bar shows a different conversation.
+                Screenshot mode only: the name is passed to the vision
+                script as --expect-title, so Qwen first checks the title
+                bar in the screenshot and refuses (VISION_WRONG_CHAT) when
+                no conversation is open or the title is a different chat.
+                That title check reads the actual window, so there is no
+                60-second last_open_chat gate here anymore (removed
+                2026-12-11): the gate blocked almost every caption, because
+                the bot is idle > 60 s most of the time even though the
+                window stays on the group -- the record age never reflected
+                the real window state.
         """
-        if url is None and not _target_chat_is_open(chat_name):
-            logger.info(
-                "[wechat_bridge] 截屏认图跳过：目标对话未确认打开 "
-                "(last_open_chat 记录不新鲜或不是该群)"
-            )
-            return None
         try:
             env = dict(os.environ)
             env["PYTHONUTF8"] = "1"

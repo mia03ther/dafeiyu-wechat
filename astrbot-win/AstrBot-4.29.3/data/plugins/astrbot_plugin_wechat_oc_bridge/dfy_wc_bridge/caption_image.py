@@ -97,17 +97,103 @@ def take_screenshot():
     img.save(path, "PNG")
     return path
 
+def _group_chat_open(expected_title=""):
+    """True when the WeChat window is showing a group conversation.
+
+    Deterministic UIA check (replaces asking Qwen to read the title bar
+    from pixels, which proved unreliable: 2026-12-11 the window WAS on
+    the target group yet Qwen still returned VISION_WRONG_CHAT, because
+    the full-screen screenshot is cluttered and the title is small).
+    Two conditions, both must hold:
+      1. UIA shows a mmui::ChatTitleBarChatRoomView (a group chat is open,
+         not the chat list and not a 1:1 DM).
+      2. last_open_chat.json names the expected group (prefix match, so a
+         trailing emoji like 🔞 is fine). The record's age is ignored:
+         the window stays on the last-opened chat until something switches
+         it, and only the bot opens chats on this laptop.
+    Returns False when UIA is unavailable or anything is unclear.
+    """
+    try:
+        import win32gui
+    except ImportError:
+        return False
+    hwnd = None
+    wins = []
+    def _cb(h, _):
+        try:
+            if win32gui.IsWindowVisible(h):
+                wins.append((h, win32gui.GetWindowText(h) or "",
+                             win32gui.GetClassName(h) or ""))
+        except Exception:
+            pass
+    try:
+        win32gui.EnumWindows(_cb, None)
+    except Exception:
+        return False
+    for h, title, cls in wins:
+        if title.lower() == "weixin" or cls == "Qt51514QWindowIcon":
+            hwnd = h
+            break
+    if not hwnd:
+        return False
+    try:
+        import uiautomation as auto
+        root = auto.ControlFromHandle(hwnd)
+    except Exception:
+        return False
+    found_room = {"v": False}
+    def _walk(ctrl, depth=0):
+        if depth > 14 or found_room["v"]:
+            return
+        try:
+            if (ctrl.ClassName or "") == "mmui::ChatTitleBarChatRoomView":
+                found_room["v"] = True
+                return
+        except Exception:
+            return
+        try:
+            children = ctrl.GetChildren()
+        except Exception:
+            children = []
+        for ch in children:
+            _walk(ch, depth + 1)
+            if found_room["v"]:
+                return
+    try:
+        _walk(root)
+    except Exception:
+        return False
+    if not found_room["v"]:
+        return False
+    if not expected_title:
+        return True
+    try:
+        with open(r"C:\dafeiyu-open\last_open_chat.json",
+                  "r", encoding="utf-8") as f:
+            rec = json.load(f)
+        name = str(rec.get("name") or "").strip()
+    except Exception:
+        return False
+    if not name:
+        return False
+    return name == expected_title or name.startswith(expected_title) \
+        or expected_title.startswith(name)
+
 def caption_screenshot(expected_title=""):
     """Describe the latest image in a screenshot of the WeChat window.
 
     expected_title: display name of the conversation the image should
-    come from. When given, first check the title bar at the top of the
-    chat window: if no conversation is open (only the chat list) or the
-    title is a different conversation, return VISION_WRONG_CHAT and
-    describe nothing -- the caller treats any VISION_* as "no caption".
+    come from. Before screenshotting, _group_chat_open verifies via UIA
+    that a group conversation is open and that the last-opened chat is
+    this group; otherwise return VISION_WRONG_CHAT and describe nothing
+    -- the caller treats any VISION_* as "no caption".
     (2026-12-07: the window was on the chat list and Qwen described a
-    list row as a poster.)
+    list row as a poster. 2026-12-11: asking Qwen itself to read the
+    title bar from the cluttered screenshot proved unreliable, so the
+    check is now deterministic UIA instead.)
     """
+    if not _group_chat_open(expected_title):
+        return "VISION_WRONG_CHAT"
     path = take_screenshot()
     if not path:
         return "VISION_NO_PIL: Pillow not available for screenshots"
@@ -119,21 +205,15 @@ def caption_screenshot(expected_title=""):
         "不要描述聊天界面本身（用户名、时间、其他消息、头像、表情符号），"
         "也不要描述上面较早的图片，只关注最下面那一张。"
     )
-    if expected_title:
-        prompt = (
-            "这是一张微信聊天窗口的截图。先看窗口顶部对话标题栏里的对话名："
-            "如果没有打开任何对话（只显示群聊列表），或者标题栏的名字不是"
-            f"「{expected_title}」（看不清标题栏时也算不是），"
-            "只输出 VISION_WRONG_CHAT，不要输出其他内容。"
-            "如果标题栏正是这个对话，再描述聊天记录里最下方、最新一条消息里的"
-            "那张图片或照片：先一句话说画面里有什么；如果图片里有文字，把文字"
-            "内容原样写出来，不要漏掉标题和关键句子。不要描述聊天界面本身"
-            "（用户名、时间、其他消息、头像、表情符号），也不要描述上面较早的"
-            "图片，只关注最下面那一张。"
-        )
     return call_vl(data_url, prompt)
 
 if __name__ == "__main__":
+    # The laptop console defaults to cp1252, which crashes on printing
+    # Chinese captions; force UTF-8 (the poller also sets PYTHONUTF8=1).
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
     if len(sys.argv) < 2:
         print("usage: caption_image.py <image_path_or_url> | --screenshot [--expect-title NAME]")
         sys.exit(2)
