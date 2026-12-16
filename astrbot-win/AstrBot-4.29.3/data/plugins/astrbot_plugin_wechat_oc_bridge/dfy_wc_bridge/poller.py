@@ -36,6 +36,12 @@ from .io_client import IoWechatClient
 # Auto-welcome: shared with the 5-min watcher cron (welcome_watcher.py).
 # Both read/write this so a join is welcomed exactly once.
 WELCOME_STATE_PATH = r"C:\dafeiyu-open\welcome_state.json"
+# Real names the owner asked the bot never to say (one per line, laptop
+# local only -- the repo is public). chain.py strips them from replies;
+# the welcome below needs its own check because it sends via
+# client.send_text directly, bypassing send_chain, and would otherwise
+# greet a rejoining member by their real-name display name.
+BLOCKED_NAMES_PATH = r"C:\dafeiyu-open\blocked_names.txt"
 # Poller heartbeat (2026-11-24): _pump writes "<unix_ts> <seq>" here at most
 # once per minute. The VM health check reads it; if AstrBot is up but the
 # heartbeat is stale >5 min, the pump loop is stuck and AstrBot gets
@@ -1793,6 +1799,16 @@ class WechatPoller:
         nick = m.group(1).strip()
         if not nick:
             return False
+        # Never greet by a blocked real name (see BLOCKED_NAMES_PATH):
+        # some members' display names ARE their real names, and this
+        # welcome bypasses send_chain's stripping.
+        try:
+            with open(BLOCKED_NAMES_PATH, encoding="utf-8") as f:
+                blocked = [line.strip() for line in f if line.strip()]
+        except OSError:
+            blocked = []
+        if any(name in nick for name in blocked):
+            nick = "新朋友"
         seq = int(item.get("seq") or 0)
         if seq and self._already_welcomed(seq):
             return True
