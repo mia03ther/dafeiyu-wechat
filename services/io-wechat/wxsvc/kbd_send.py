@@ -1561,6 +1561,17 @@ def kbd_send_image(group_name: str, image_path: str) -> str:
     _open_group(group_name, hwnd)
     _input_click(hwnd)
     time.sleep(0.5)
+    # Clear the input box before pasting the image (2026-12-16): opening
+    # the group pastes the group name into the sidebar search box, but
+    # when that click misses focus the paste leaks into the chat input
+    # instead, and the Enter below then sends the group name as a text
+    # message ahead of the image (proven by screenshot: the bot posted
+    # the group name, then the sticker). Text sends are protected by
+    # _verify_input_box's exact match; image sends had no such guard.
+    # Ctrl+A + Delete drops any leaked text so only the image goes out.
+    _hotkey(win32con.VK_CONTROL, ord("A"))
+    _key(win32con.VK_DELETE)
+    time.sleep(0.3)
     _set_clipboard_image(image_path)
     _hotkey(win32con.VK_CONTROL, ord("V"))
     time.sleep(1.5)
