@@ -21,6 +21,13 @@ from .io_client import IoWechatClient
 
 SPLIT_FLAG = r"C:\dafeiyu-open\split_disabled"
 MAX_SEGMENTS = 3
+# Real names the owner asked the bot never to say in the group. The list
+# lives only in this laptop-local file (one name per line): the repo is
+# public, so the names must never be written into code. Missing file =
+# no blocking, behavior unchanged. Needed because those members' WeChat
+# display names ARE their real names, so the model sees them on every
+# message and the persona rule alone cannot guarantee it stays silent.
+BLOCKED_NAMES_PATH = r"C:\dafeiyu-open\blocked_names.txt"
 
 # Safety net: the on_llm_response hook in main.py strips these, but
 # proactive replies bypass that hook (2026-12-03 14:50: a proactive
@@ -99,6 +106,20 @@ async def send_chain(
     text = _THINK_BRACKET_RE.sub("", text)
     text = _THINK_HEADING_RE.sub("", text)
     text = _REACT_RE.sub("", text).strip()
+    # Hard block: strip real names the owner asked the bot never to say
+    # (see BLOCKED_NAMES_PATH). Covers @ replies and proactive replies
+    # alike, since both end here. Removing a name can leave the sentence
+    # bare ("X说得对" -> "说得对"), which is acceptable; a reply that was
+    # only the name becomes empty and is dropped by the check below.
+    try:
+        with open(BLOCKED_NAMES_PATH, encoding="utf-8") as f:
+            blocked = [line.strip() for line in f if line.strip()]
+    except OSError:
+        blocked = []
+    for name in blocked:
+        text = text.replace(name, "")
+    if blocked:
+        text = re.sub(r"\s{2,}", " ", text).strip(" ，、")
     # Drop a trailing dangling comma: the model often trails off with
     # "…嘛，" and a reply ending in "，" reads as an unfinished sentence.
     # Proactive replies bypass the hook's truncation, so this is the only
