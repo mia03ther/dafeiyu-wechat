@@ -1789,9 +1789,10 @@ class WechatPoller:
         chat_uid = str(item.get("chat_uid") or "").strip()
         if not chat_uid.endswith("@chatroom"):
             return False
-        allowed = [str(x).strip() for x in (self.settings.get("allow_chats") or [])
-                   if str(x).strip()]
-        if allowed and chat_uid not in allowed:
+        # Hard whitelist (迈阿醚 only), not just allow_chats config:
+        # a join in any other group must not be welcomed (io_client
+        # blocks the send too; don't even mark it welcomed).
+        if chat_uid not in ALLOWED_GROUP_UIDS:
             return False
         m = re.search(r'name="adder".*?<nickname><!\[CDATA\[(.*?)\]\]>', content, re.DOTALL)
         if not m:
@@ -1803,9 +1804,9 @@ class WechatPoller:
         # some members' display names ARE their real names, and this
         # welcome bypasses send_chain's stripping.
         try:
-            with open(BLOCKED_NAMES_PATH, encoding="utf-8") as f:
+            with open(BLOCKED_NAMES_PATH, encoding="utf-8-sig") as f:
                 blocked = [line.strip() for line in f if line.strip()]
-        except OSError:
+        except Exception:  # missing/GBK/BOM file must not crash the send
             blocked = []
         if any(name in nick for name in blocked):
             nick = "新朋友"
@@ -2158,11 +2159,27 @@ class WechatPoller:
         except Exception:
             return False, "人物卡文件不存在，没什么可忘的"
         target = None
-        for wxid, card in (data or {}).items():
-            nick = str((card or {}).get("nickname") or "")
-            if name.lower() in nick.lower() or nick.lower() in name.lower():
-                target = wxid
-                break
+        # Exact nickname match first. The old bidirectional substring
+        # match was dangerous: an empty nickname matches anyone
+        # ("" in name is True) and a 1-char name matches the first
+        # card containing it -- then a permanent tombstone deletes
+        # the wrong person forever. Fall back to substring only when
+        # it is unique; ambiguous matches refuse and list candidates.
+        cards = [(wxid, str((card or {}).get("nickname") or ""))
+                 for wxid, card in (data or {}).items()]
+        exact = [w for w, nick in cards if nick and nick.lower() == name.lower()]
+        if len(exact) == 1:
+            target = exact[0]
+        elif len(exact) > 1:
+            return False, f"有 {len(exact)} 张卡都叫「{name}」，分不清，没删"
+        else:
+            subs = [(w, nick) for w, nick in cards
+                    if nick and name.lower() in nick.lower()]
+            if len(subs) == 1:
+                target = subs[0][0]
+            elif len(subs) > 1:
+                names = "、".join(nick for _, nick in subs[:5])
+                return False, f"「{name}」匹配到多张卡（{names}），写全名再试，没删"
         if not target:
             return False, f"没找到叫「{name}」的人物卡"
         nick = str((data.get(target) or {}).get("nickname") or target)
@@ -2223,12 +2240,18 @@ class WechatPoller:
         text = str(item.get("content") or "").strip()
         if not text or not sender_uid or not chat_uid.endswith("@chatroom"):
             return False
-        allowed = [str(x).strip() for x in (self.settings.get("allow_chats") or [])
-                   if str(x).strip()]
-        if allowed and chat_uid not in allowed:
+        # Hard whitelist, not just allow_chats config: root replies
+        # carry ops/finance details and must never go to another
+        # group (io_client also blocks the send; don't even process).
+        if chat_uid not in ALLOWED_GROUP_UIDS:
             return False
         code = self._root_code()
-        if not code or not text.startswith(code):
+        # Word boundary: "sudoku..." starts with the code "sudo" but
+        # is not a root command. Require code + whitespace (or bare
+        # code = help).
+        if not code or not (text == code or text.startswith(code + " ")
+                            or text.startswith(code + "\t")
+                            or text.startswith(code + "\n")):
             return False
         # The message starts with the code. Wrong sender: log it, stay
         # silent, fall through to normal handling.

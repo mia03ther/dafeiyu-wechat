@@ -76,6 +76,14 @@ def build_event(item: dict, client: IoWechatClient, session_id: str, proactive: 
         for m in (item.get("mentions") or [])
         if isinstance(m, dict) and m.get("is_bot") and str(m.get("name") or "")
     ]
+    if not bot_names and is_group and "@大肥鱼" in text:
+        # Fallback mention: io-wechat sometimes leaves `mentions` empty
+        # even when the text literally @s the bot. The poller already
+        # treats that as a mention and emits it, but without an At
+        # segment AstrBot's wake check ignores the event and the @ is
+        # silently never answered. Synthesize the mention here so the
+        # At segment is created and the @name is stripped below.
+        bot_names = ["大肥鱼"]
     for name in bot_names:
         text = text.replace(f"@{name}", "", 1)
     text = text.strip()

@@ -106,15 +106,22 @@ async def send_chain(
     text = _THINK_BRACKET_RE.sub("", text)
     text = _THINK_HEADING_RE.sub("", text)
     text = _REACT_RE.sub("", text).strip()
+    # Strip a self-@ token instead of losing the whole reply: io_client
+    # blocks any outgoing group text containing "@大肥鱼" (self-@ guard),
+    # so a reply that merely quotes the user's @ would silently vanish.
+    # Removing the token here keeps the reply; io_client stays as the
+    # backstop.
+    if "@大肥鱼" in text:
+        text = text.replace("@大肥鱼🐟", "").replace("@大肥鱼", "").strip()
     # Hard block: strip real names the owner asked the bot never to say
     # (see BLOCKED_NAMES_PATH). Covers @ replies and proactive replies
     # alike, since both end here. Removing a name can leave the sentence
     # bare ("X说得对" -> "说得对"), which is acceptable; a reply that was
     # only the name becomes empty and is dropped by the check below.
     try:
-        with open(BLOCKED_NAMES_PATH, encoding="utf-8") as f:
+        with open(BLOCKED_NAMES_PATH, encoding="utf-8-sig") as f:
             blocked = [line.strip() for line in f if line.strip()]
-    except OSError:
+    except Exception:  # missing/GBK/BOM file must not crash the send
         blocked = []
     for name in blocked:
         text = text.replace(name, "")
