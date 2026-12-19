@@ -43,15 +43,25 @@ def load_key():
             pass
     return ""
 
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_IMAGE_MAGIC = (b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"RIFF", b"BM")
+
+
 def image_to_data_url(path_or_url):
     if path_or_url.startswith("http"):
         req = urllib.request.Request(path_or_url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=25) as r:
-            blob = r.read()
+            # Bounded read: an unbounded r.read() on a hostile or broken
+            # URL can balloon memory before base64 inflates it further.
+            blob = r.read(MAX_IMAGE_BYTES + 1)
         mime = r.headers.get("Content-Type", "image/png").split(";")[0]
     else:
         with open(path_or_url, "rb") as f:
-            blob = f.read()
+            blob = f.read(MAX_IMAGE_BYTES + 1)
+    if len(blob) > MAX_IMAGE_BYTES:
+        raise ValueError("image too large (>10MB), refusing to caption")
+    if not blob.startswith(_IMAGE_MAGIC):
+        raise ValueError("not an image (bad magic bytes), refusing to caption")
         ext = os.path.splitext(path_or_url)[1].lower()
         mime = {"png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                 ".gif": "image/gif", ".webp": "image/webp"}.get(ext, "image/png")

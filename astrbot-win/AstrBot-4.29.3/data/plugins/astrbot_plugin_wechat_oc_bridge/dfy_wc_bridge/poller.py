@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import ipaddress
 import json
 import math
 import os
@@ -334,6 +335,72 @@ def _bing_search_sync(query: str) -> list[dict]:
     return results
 
 
+def _host_is_public(host: str) -> bool:
+    """True only when `host` resolves exclusively to public IPs.
+
+    SSRF guard for link fetching: any group member can post a URL, and
+    the fetch runs on the laptop -- without this, a link to
+    127.0.0.1:6185 (AstrBot dashboard), the io-wechat bridge, a LAN
+    router admin page, or a Tailscale address (100.64/10, which
+    ipaddress counts as private) would be fetched and its text fed
+    into the LLM prompt, where the bot can quote it back to the group.
+    Every resolved address must be public; one private answer (DNS
+    rebinding shape) blocks the fetch. Resolution failure blocks too.
+    """
+    host = (host or "").strip().strip("[]").lower()
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        addrs = [ipaddress.ip_address(host)]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except Exception:
+            return False
+        addrs = []
+        for info in infos:
+            try:
+                addrs.append(ipaddress.ip_address(info[4][0]))
+            except Exception:
+                return False
+        if not addrs:
+            return False
+    for ip in addrs:
+        # is_global is the load-bearing check: is_private misses the
+        # 100.64/10 shared range (Tailscale) on Python 3.12+, while
+        # is_global=False covers private/loopback/link-local/reserved/
+        # CGNAT/documentation ranges. Multicast reports is_global=True,
+        # so it needs its own check.
+        if not ip.is_global or ip.is_multicast:
+            return False
+    return True
+
+
+def _url_is_public(url: str) -> bool:
+    try:
+        parts = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    return _host_is_public(parts.hostname or "")
+
+
+class _PublicOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to public hosts (re-validate every hop).
+
+    A public URL redirecting to 169.254.169.254 or a LAN address is
+    the standard SSRF bypass; the initial-URL check alone misses it.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _url_is_public(newurl):
+            raise urllib.error.HTTPError(
+                newurl, code, "redirect to non-public host blocked",
+                headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _fetch_link_sync(url: str) -> str | None:
     """Blocking link fetch. Returns readable page text (<=LINK_FETCH_MAX_CHARS) or None.
 
@@ -346,6 +413,9 @@ def _fetch_link_sync(url: str) -> str | None:
     """
     if not url.startswith(("http://", "https://")):
         return None
+    if not _url_is_public(url):
+        logger.warning(f"[wechat_bridge] 链接指向非公网地址，拒绝抓取: {url[:80]}")
+        return None
     req = urllib.request.Request(url, headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/120.0 Safari/537.36",
@@ -354,7 +424,8 @@ def _fetch_link_sync(url: str) -> str | None:
         "Accept-Encoding": "identity",
     })
     try:
-        with urllib.request.urlopen(req, timeout=LINK_FETCH_TIMEOUT_S) as r:
+        opener = urllib.request.build_opener(_PublicOnlyRedirectHandler)
+        with opener.open(req, timeout=LINK_FETCH_TIMEOUT_S) as r:
             ctype = (r.headers.get("Content-Type") or "").lower()
             if "text" not in ctype and "html" not in ctype and "xml" not in ctype:
                 return None
@@ -736,6 +807,12 @@ class WechatPoller:
             if "@大肥鱼" in str(item.get("content") or ""):
                 has_mention = True
         if has_mention:
+            # Capture the user's own words before attachments are glued
+            # on: websearch must query ONLY what the user asked, never
+            # the attached link body / image caption (that text would
+            # leak to Bing and crowd the real question out of the
+            # 100-char query).
+            orig_text = str(item.get("content") or "")
             # 问图 (2026-11-22)：@ 问图时先把最近的图片描述贴进问题本身，
             # 不依赖群聊窗口（实测描述进不了 @ 回复的上下文）。
             item = await self._maybe_attach_image_caption(item, chat)
@@ -744,7 +821,7 @@ class WechatPoller:
             item = await self._maybe_attach_link(item, chat)
             # Web search (2026-11-17): @ + question -> Bing first, results
             # go into the prompt so the answer is grounded, not guessed.
-            item = await self._maybe_websearch(item)
+            item = await self._maybe_websearch(item, orig_text)
             # @ the bot: reply fast (~1s), don't batch. If the same person
             # has a pending batch, fold the @ into it and flush it all now
             # (one reply, not two). Otherwise flush any other pending batch
@@ -1368,19 +1445,24 @@ class WechatPoller:
         )
         return item
 
-    async def _maybe_websearch(self, item: dict) -> dict:
+    async def _maybe_websearch(self, item: dict, orig_text: str = "") -> dict:
         """@-question -> Bing search, inject results into the LLM prompt.
 
         Only for @-mentions that look like questions. Never raises; any
         failure returns the item unchanged (the bot just answers from its
         own knowledge). Kill switch: C:\\dafeiyu-open\\websearch_disabled.
+        The query is built from orig_text (the user's own words before
+        link/caption attachments were glued onto the item), so attached
+        content never leaks to Bing.
         """
         if os.path.exists(WEBSEARCH_FLAG):
             return item
         text = str(item.get("content") or "")
-        if not _websearch_looks_like_question(text):
+        ask = orig_text or text
+        if not _websearch_looks_like_question(ask):
             return item
-        query = re.sub(r"@\S+", "", text)
+        query = re.sub(r"@\S+", "", ask)
+        query = re.sub(r"https?://\S+", "", query)
         query = re.sub(r"\s+", " ", query).strip()
         if len(query) < 2:
             return item
