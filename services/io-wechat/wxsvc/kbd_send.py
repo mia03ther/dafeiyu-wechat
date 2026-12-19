@@ -187,6 +187,27 @@ def _focus(hwnd: int) -> bool:
     return win32gui.GetForegroundWindow() == hwnd
 
 
+def _focus_or_abort(hwnd: int) -> None:
+    """Foreground WeChat or raise before any mouse/keyboard op.
+
+    The send paths drive global input (clicks, Ctrl+V, Ctrl+A/Delete,
+    Enter). If WeChat is not the foreground window those keystrokes
+    land in whatever app is on top -- Ctrl+A/Delete can wipe the
+    user's text there. The old code logged "continuing anyway" and
+    sent blind. Retry focus once (transient overlays clear), then
+    abort: a reported failed send beats typing into another app.
+    """
+    if _focus(hwnd):
+        return
+    time.sleep(0.5)
+    if _focus(hwnd):
+        return
+    raise RuntimeError(
+        "kbd_send: WeChat is not the foreground window; aborting "
+        "before keyboard input could land in another app"
+    )
+
+
 def _is_window_hung(hwnd: int) -> bool | None:
     """True if the window's UI thread is not responding (Task Manager's
     'Not Responding' test). Uses user32.IsHungAppWindow. Returns None when
@@ -1296,8 +1317,7 @@ def kbd_send_group(group_name: str, text: str, keep_newlines: bool = False) -> s
     hwnd = _best_weixin_hwnd()
     if not hwnd:
         raise RuntimeError("kbd_send: no Weixin main window found")
-    if not _focus(hwnd):
-        log("kbd_send: foreground did not match, continuing anyway")
+    _focus_or_abort(hwnd)
 
     # Open the group; retry once if the first attempt fails (UIA can be
     # stale on first try -- this is the "微信附着断了" 503). Retry is safe:
@@ -1441,8 +1461,7 @@ def kbd_send_dm(contact_name: str, text: str, keep_newlines: bool = False) -> st
     hwnd = _best_weixin_hwnd()
     if not hwnd:
         raise RuntimeError("kbd_send: no Weixin main window found")
-    if not _focus(hwnd):
-        log("kbd_send: foreground did not match, continuing anyway")
+    _focus_or_abort(hwnd)
 
     # Open the contact chat; retry once if the first attempt fails (UIA can
     # be stale on first try). Retry is safe: no message text has been pasted
@@ -1556,8 +1575,7 @@ def kbd_send_image(group_name: str, image_path: str) -> str:
     hwnd = _best_weixin_hwnd()
     if not hwnd:
         raise RuntimeError("kbd_send: no Weixin main window found")
-    if not _focus(hwnd):
-        log("kbd_send: foreground did not match, continuing anyway")
+    _focus_or_abort(hwnd)
     _open_group(group_name, hwnd)
     _input_click(hwnd)
     time.sleep(0.5)

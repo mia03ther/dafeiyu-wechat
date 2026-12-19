@@ -13,6 +13,12 @@ from .contacts import chat, display_name
 from .kbd_send import kbd_send_dm, kbd_send_group, kbd_send_image
 from .util import log
 
+# Single-group hard whitelist (bot withdrawn from 广外 2026-12-04,
+# serves only 迈阿醚). Last line of defense: /send and /send_image
+# listen on localhost, so any local process could otherwise post to
+# any group. Bridge enforces the same list in io_client.
+ALLOWED_GROUP_UIDS = {"54306443862@chatroom"}
+
 
 def in_quiet() -> bool:
     hour = time.localtime().tm_hour
@@ -69,6 +75,8 @@ def gate_rollback(uid: str, text: str) -> None:
 
 
 def send_uid(uid: str, text: str, exact: bool = False, keep_newlines: bool = False) -> str:
+    if uid.endswith("@chatroom") and uid not in ALLOWED_GROUP_UIDS:
+        raise RuntimeError("非白名单群，拒绝发送: " + uid)
     verdict = send_gate(uid, text)
     if verdict:
         state.counts.inc(f"send_blocked_{verdict}")
@@ -81,7 +89,12 @@ def send_uid(uid: str, text: str, exact: bool = False, keep_newlines: bool = Fal
     if uid.endswith("@chatroom"):
         name = display_name(uid) or uid
         try:
-            status = kbd_send_group(name, text, keep_newlines=keep_newlines)
+            # Serialize all keyboard sends on wx_lock: the laptop has
+            # one keyboard/clipboard/foreground window, and the HTTP
+            # server is threaded. Concurrent sends踩 each other's
+            # paste/focus and can land in the wrong chat.
+            with state.wx_lock:
+                status = kbd_send_group(name, text, keep_newlines=keep_newlines)
         except Exception:
             gate_rollback(uid, text)
             raise
@@ -96,7 +109,8 @@ def send_uid(uid: str, text: str, exact: bool = False, keep_newlines: bool = Fal
     # The gate is rolled back only if BOTH paths fail (see except below).
     dm_name = display_name(uid) or uid
     try:
-        status = kbd_send_dm(dm_name, text, keep_newlines=keep_newlines)
+        with state.wx_lock:
+            status = kbd_send_dm(dm_name, text, keep_newlines=keep_newlines)
         with state.stats_lock:
             state.stats["sent"] += 1
         state.counts.inc("sent")
@@ -149,10 +163,13 @@ def send_image_uid(uid: str, image_path: str) -> str:
     import os
     if not uid.endswith("@chatroom"):
         raise RuntimeError("send_image_uid: only groups supported (got " + uid + ")")
+    if uid not in ALLOWED_GROUP_UIDS:
+        raise RuntimeError("非白名单群，拒绝发图: " + uid)
     if not os.path.isfile(image_path):
         raise RuntimeError("send_image_uid: image not found: " + image_path)
     name = display_name(uid) or uid
-    status = kbd_send_image(name, image_path)
+    with state.wx_lock:
+        status = kbd_send_image(name, image_path)
     with state.stats_lock:
         state.stats["sent"] += 1
     state.counts.inc("sent")

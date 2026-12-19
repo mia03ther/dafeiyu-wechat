@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import httpx
-import os
 
 from astrbot.api import logger
 
@@ -19,6 +18,21 @@ def _json(resp) -> dict:
 
 def _err(data: dict):
     return data.get("error") or data.get("message") or data or "未知错误"
+
+
+# Single-group hard whitelist. The bot was withdrawn from 广外
+# (45270768515@chatroom) on 2026-12-04 and serves only 迈阿醚.
+# Enforced here, the one choke point every bridge send (reply,
+# proactive, welcome, root, sticker, adapter) passes through, so no
+# caller can reach another group whatever config it read. The old
+# guard only blocked 广外 while a mute flag file existed; the file
+# does not exist, so 广外 stayed reachable. DMs (non-@chatroom) are
+# gated in the poller and pass through here.
+ALLOWED_GROUP_UIDS = {"54306443862@chatroom"}
+
+
+def _group_blocked(to: str) -> bool:
+    return str(to or "").endswith("@chatroom") and to not in ALLOWED_GROUP_UIDS
 
 
 class IoWechatClient:
@@ -51,15 +65,9 @@ class IoWechatClient:
             logger.warning(
                 f"[wechat_bridge] 自@拦截，未发送 -> {to}: {(text or '')[:60]}")
             return False
-        # Guangwai mute guard (2026-11-17): bot muted by group admin
-        # for 24h (~21:29). While C:\dafeiyu-open\guangwai_muted
-        # exists, block ALL sends to Guangwai (WeChat drops them
-        # silently anyway) and log it, instead of sending.
-        if to == "45270768515@chatroom" and os.path.exists(
-            r"C:\dafeiyu-open\guangwai_muted"
-        ):
+        if _group_blocked(to):
             logger.warning(
-                f"[wechat_bridge] 广外禁言中，拦截 -> {to}")
+                f"[wechat_bridge] 非白名单群拦截，未发送 -> {to}")
             return False
         payload = {"to": to, "text": text, "keep_newlines": keep_newlines}
         try:
@@ -80,15 +88,9 @@ class IoWechatClient:
 
     async def send_image(self, to: str, path: str) -> bool:
         """POST /send_image: send an image file to a group (sticker send-back)."""
-        # Guangwai mute guard (2026-11-17): bot muted by group admin
-        # for 24h (~21:29). While C:\dafeiyu-open\guangwai_muted
-        # exists, block ALL sends to Guangwai (WeChat drops them
-        # silently anyway) and log it, instead of sending.
-        if to == "45270768515@chatroom" and os.path.exists(
-            r"C:\dafeiyu-open\guangwai_muted"
-        ):
+        if _group_blocked(to):
             logger.warning(
-                f"[wechat_bridge] 广外禁言中，拦截 -> {to}")
+                f"[wechat_bridge] 非白名单群拦截，未发图 -> {to}")
             return False
         payload = {"to": to, "path": path}
         try:
