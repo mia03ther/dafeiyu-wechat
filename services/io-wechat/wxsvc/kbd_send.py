@@ -65,6 +65,14 @@ def _set_clipboard_image(path: str) -> None:
     go as CF_DIB (bitmap), as before.
     """
     if path.lower().endswith(".gif"):
+        # Validate content, not just the extension: CF_HDROP pastes the
+        # actual FILE, so any renamed file would be sent as an
+        # attachment. Only a real GIF header may take this path.
+        with open(path, "rb") as f:
+            header_bytes = f.read(6)
+        if header_bytes not in (b"GIF87a", b"GIF89a"):
+            raise RuntimeError(
+                "kbd_send: refusing to send non-GIF file as .gif: " + path)
         import struct
 
         # DROPFILES: pFiles=20, pt=(0,0), fNC=FALSE, fWide=TRUE (Unicode).
@@ -520,28 +528,36 @@ def _search_history_open() -> bool:
 
 
 def _click_search_result(short: str, full_name: str) -> bool:
-    """Click the target group in the Ctrl+F search dropdown via UIA.
+    """Click the target chat in the search dropdown via UIA.
 
-    Finds the first mmui::SearchContentCellView whose Name contains the
-    distinctive short query (the Group Chats section comes before Official
-    Accounts in the dropdown, so the first match is the group). Returns
-    True when it clicked something, False when nothing matched.
+    Collects ALL mmui::SearchContentCellView cells whose Name contains
+    the short query, then picks deterministically:
+      * an exact-name cell wins (name == full_name, or full_name plus a
+        <=2-char suffix such as the group-name emoji; prefix-exact only
+        counts for names >=3 chars, so a DM named "B" never "exactly"
+        matches "Bob");
+      * with no exact cell, a single distinct partial name is clicked;
+      * multiple distinct partial names with no exact match = ambiguous
+        -> click nothing and return False. The old code clicked the
+        FIRST partial match (its exact-preference branch was dead code:
+        it returned on the first cell either way), so a similarly named
+        chat listed first would receive the message.
+    Returns True when it clicked, False when nothing safe matched.
     """
     try:
         import uiautomation as auto  # type: ignore
     except Exception as exc:  # noqa: BLE001
         log("kbd_send: uiautomation import failed:", exc)
         return False
-    target = None
     try:
         root = auto.GetRootControl()
     except Exception as exc:  # noqa: BLE001
         log("kbd_send: UIA root failed:", exc)
         return False
+    matches = []  # (name, ctrl)
 
     def _walk(ctrl, depth=0):
-        nonlocal target
-        if target is not None or depth > 9:
+        if depth > 9:
             return
         try:
             name = ctrl.Name or ""
@@ -549,29 +565,38 @@ def _click_search_result(short: str, full_name: str) -> bool:
         except Exception:
             return
         if cls == "mmui::SearchContentCellView" and name and short in name:
-            # Prefer the exact full group name when present.
-            if full_name in name or name == full_name:
-                target = ctrl
-                return
-            if target is None:
-                target = ctrl
-                return
+            matches.append((name, ctrl))
         try:
             children = ctrl.GetChildren()
         except Exception:
             children = []
         for ch in children:
             _walk(ch, depth + 1)
-            if target is not None:
-                return
 
     try:
         _walk(root)
     except Exception as exc:  # noqa: BLE001
         log("kbd_send: UIA walk failed:", exc)
         return False
-    if target is None:
+    if not matches:
         return False
+
+    def _is_exact(name: str) -> bool:
+        if name == full_name:
+            return True
+        return (len(full_name) >= 3 and name.startswith(full_name)
+                and len(name) - len(full_name) <= 2)
+
+    exact = [(n, c) for n, c in matches if _is_exact(n)]
+    if exact:
+        name, target = exact[0]
+    else:
+        distinct = {n for n, _c in matches}
+        if len(distinct) > 1:
+            log("kbd_send: ambiguous search results for %r: %r; not clicking"
+                % (full_name, sorted(distinct)[:5]))
+            return False
+        name, target = matches[0]
     try:
         r = target.BoundingRectangle
         cx = (r.left + r.right) // 2
@@ -579,7 +604,7 @@ def _click_search_result(short: str, full_name: str) -> bool:
     except Exception as exc:  # noqa: BLE001
         log("kbd_send: UIA rect failed:", exc)
         return False
-    log("kbd_send: UIA clicked search result center (%d,%d)" % (cx, cy))
+    log("kbd_send: UIA clicked search result %r center (%d,%d)" % (name, cx, cy))
     _click(cx, cy)
     return True
 
@@ -822,26 +847,33 @@ def _sidebar_search_edit(hwnd: int):
     return found[0] if found else None
 
 
-def _open_group_sidebar(group_name: str, hwnd: int) -> bool:
+def _open_group_sidebar(group_name: str, hwnd: int) -> str:
     """Open the group via the sidebar's own search box (primary path).
 
     Click the sidebar Search Edit -> paste short name -> UIA-click the
-    SearchContentCellView result. Returns True on success, False when the
-    sidebar control is missing or no result matched (caller falls back to
-    Ctrl+F). Raises RuntimeError only when a group opened but the search
-    history popup appeared instead (same guard as the Ctrl+F path).
+    SearchContentCellView result. Returns:
+      "opened"    clicked a verified result cell;
+      "no_box"    sidebar control missing/unreadable (UI stale -- caller
+                  revives UIA / falls back to coords / Ctrl+F);
+      "no_result" search ran but no safe result cell matched. The group
+                  is not in the results (or the match was ambiguous);
+                  the caller must NOT fall into the coordinate blind
+                  click, which would open whatever chat sits at that
+                  offset in the session list.
+    Raises RuntimeError only when the search history popup appeared
+    instead of the group (same guard as the Ctrl+F path).
     """
     edit = _sidebar_search_edit(hwnd)
     if edit is None:
         log("kbd_send: sidebar search box not found, falling back to Ctrl+F")
-        return False
+        return "no_box"
     try:
         r = edit.BoundingRectangle
         cx = (r.left + r.right) // 2
         cy = (r.top + r.bottom) // 2
     except Exception as exc:  # noqa: BLE001
         log("kbd_send: sidebar search rect failed:", exc)
-        return False
+        return "no_box"
     _click(cx, cy)
     time.sleep(0.5)
     short = _short_name(group_name)
@@ -850,7 +882,7 @@ def _open_group_sidebar(group_name: str, hwnd: int) -> bool:
     time.sleep(1.5)
     if not _click_search_result(short, group_name):
         log("kbd_send: sidebar search found no result for %r" % (group_name,))
-        return False
+        return "no_result"
     time.sleep(2.0)
     _close_search_history()
     if _search_history_open():
@@ -859,7 +891,7 @@ def _open_group_sidebar(group_name: str, hwnd: int) -> bool:
             % (group_name,)
         )
     log("kbd_send: opened group via sidebar search:", group_name)
-    return True
+    return "opened"
 
 
 def _read_clipboard() -> str:
@@ -1234,11 +1266,19 @@ def _open_group(group_name: str, hwnd: int | None = None) -> None:
     if hwnd and _current_chat_is_target(group_name, hwnd):
         log("kbd_send: already in target chat, skipping search:", group_name)
         return
+    # "no_result" from a sidebar search means the search RAN and the
+    # group was not (safely) in the results. From there, only the
+    # UIA-verified Ctrl+F path may still try; the coordinate fallback
+    # blind-clicks the first-result offset and would open an arbitrary
+    # chat from the session list, so it is skipped entirely.
+    searched_no_result = False
     if hwnd:
         try:
-            if _open_group_sidebar(group_name, hwnd):
+            res = _open_group_sidebar(group_name, hwnd)
+            if res == "opened":
                 _record_opened_chat(group_name)
                 return
+            searched_no_result = res == "no_result"
         except RuntimeError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1250,24 +1290,34 @@ def _open_group(group_name: str, hwnd: int | None = None) -> None:
         # Two rounds (2026-12-01): the tree sometimes needs a second
         # revive + a longer settle before it materializes; a single
         # round was not enough on the 2026-12-01 morning freeze.
+        # Skipped when the search already ran and found nothing: the UI
+        # is demonstrably alive, reviving it cannot conjure the group.
         for _round in (1, 2):
+            if searched_no_result:
+                break
             if not _window_has_search_box(hwnd):
                 log("kbd_send: search box missing, hot-activating UIA gate (round %d)" % _round)
                 if _hot_activate_uia(hwnd):
                     try:
-                        if _open_group_sidebar(group_name, hwnd):
+                        res = _open_group_sidebar(group_name, hwnd)
+                        if res == "opened":
                             _record_opened_chat(group_name)
                             return
+                        searched_no_result = res == "no_result"
                     except RuntimeError:
                         raise
                     except Exception as exc:  # noqa: BLE001
                         log("kbd_send: sidebar open after hot-activate failed:", exc)
+                if searched_no_result:
+                    break
                 log("kbd_send: search box still missing, waking window and re-probing (round %d)" % _round)
                 if _wake_window(hwnd):
                     try:
-                        if _open_group_sidebar(group_name, hwnd):
+                        res = _open_group_sidebar(group_name, hwnd)
+                        if res == "opened":
                             _record_opened_chat(group_name)
                             return
+                        searched_no_result = res == "no_result"
                     except RuntimeError:
                         raise
                     except Exception as exc:  # noqa: BLE001
@@ -1284,10 +1334,13 @@ def _open_group(group_name: str, hwnd: int | None = None) -> None:
         # Coordinate fallback (2026-11-16): when the UIA tree is collapsed
         # the Ctrl+F path cannot click its dropdown result either, so try
         # the no-UIA coordinate open before falling back to Ctrl+F.
-        if hwnd:
+        # Never after a proven no-result search (see above), and a coords
+        # open is NOT recorded in last_open_chat.json: it is unverified
+        # (fixed-offset click), and recording it would let the next send
+        # skip the search straight into whatever chat actually opened.
+        if hwnd and not searched_no_result:
             try:
                 if _open_group_coords(group_name, hwnd):
-                    _record_opened_chat(group_name)
                     return
             except RuntimeError:
                 raise
@@ -1564,6 +1617,55 @@ def kbd_send_dm(contact_name: str, text: str, keep_newlines: bool = False) -> st
     return "kbd-sent"
 
 
+def _chat_items_snapshot(hwnd: int | None):
+    """(image_count, total_count, tail_signature) of visible chat items.
+
+    Image bubbles are mmui::ChatImageItemView (probed live 2026-12-19);
+    text bubbles mmui::ChatTextItemView, timestamps mmui::ChatItemView.
+    tail_signature is the last 3 items as (class, name-prefix) pairs:
+    the UIA tree only holds viewport items, so counts can stay flat
+    when a new message scrolls the oldest out -- a changed tail ending
+    in an image still proves something was added. Returns None when
+    the tree is unreadable (no items at all / UIA collapsed) so the
+    caller can fall back to weaker evidence instead of failing a send
+    it cannot verify.
+    """
+    if not hwnd:
+        return None
+    try:
+        import uiautomation as auto  # type: ignore
+        root = auto.ControlFromHandle(hwnd)
+    except Exception:
+        return None
+    items = []
+
+    def _walk(ctrl, depth=0):
+        if depth > 20:
+            return
+        try:
+            cls = ctrl.ClassName or ""
+            name = ctrl.Name or ""
+        except Exception:
+            return
+        if cls.endswith("ItemView") and "Chat" in cls:
+            items.append((cls, name[:20]))
+        try:
+            children = ctrl.GetChildren()
+        except Exception:
+            children = []
+        for ch in children:
+            _walk(ch, depth + 1)
+
+    try:
+        _walk(root)
+    except Exception:
+        return None
+    if not items:
+        return None
+    img = sum(1 for c, _n in items if c == "mmui::ChatImageItemView")
+    return img, len(items), tuple(items[-3:])
+
+
 def kbd_send_image(group_name: str, image_path: str) -> str:
     """Send an image file to the group named `group_name`.
 
@@ -1577,6 +1679,13 @@ def kbd_send_image(group_name: str, image_path: str) -> str:
         raise RuntimeError("kbd_send: no Weixin main window found")
     _focus_or_abort(hwnd)
     _open_group(group_name, hwnd)
+    # Delivery verification baseline (2026-12-19): image sends used to
+    # paste + Enter + report kbd-sent-image unconditionally, so a paste
+    # that never landed (focus slip) silently lost the poster/sticker.
+    # Snapshot the visible chat items now; after Enter, a new image
+    # item must appear. Snapshot before clicking the input so a message
+    # arriving mid-send is the only false-positive source.
+    before = _chat_items_snapshot(hwnd)
     _input_click(hwnd)
     time.sleep(0.5)
     # Clear the input box before pasting the image (2026-12-16): opening
@@ -1595,5 +1704,47 @@ def kbd_send_image(group_name: str, image_path: str) -> str:
     time.sleep(1.5)
     _key(win32con.VK_RETURN)
     time.sleep(1.0)
+    # Verify delivery against the baseline. Delivered when an image
+    # item was added, or the list grew ending in an image, or the last
+    # item became an image (virtualized lists can keep counts flat as
+    # the oldest item scrolls out). Only a readable tree with NOTHING
+    # changed proves non-delivery; an unreadable tree falls back to
+    # input-box-empty evidence, mirroring the text path. Raising on a
+    # false negative would make poster callers retry into a duplicate,
+    # so the bar for raising is deliberately "provably nothing moved".
+    if before is None:
+        if not _input_box_is_empty(hwnd):
+            _input_click(hwnd)
+            _hotkey(win32con.VK_CONTROL, ord("A"))
+            _key(win32con.VK_DELETE)
+            raise RuntimeError(
+                "kbd_send: image still in input box after Enter; not sent")
+        log("kbd_send: chat list unreadable, accepting box-empty evidence "
+            "for image to", group_name)
+    else:
+        delivered = False
+        for _attempt in range(6):
+            after = _chat_items_snapshot(hwnd)
+            if after is None:
+                delivered = True  # tree collapsed mid-check; cannot disprove
+                break
+            b_img, b_total, b_tail = before
+            a_img, a_total, a_tail = after
+            a_last_img = bool(a_tail) and a_tail[-1][0] == "mmui::ChatImageItemView"
+            if (a_img > b_img
+                    or (a_total > b_total and a_last_img)
+                    or (a_last_img and a_tail != b_tail)):
+                delivered = True
+                break
+            time.sleep(1.0)
+        if not delivered:
+            # Clear any stuck image so it cannot go out with a later
+            # Enter, then report failure honestly.
+            _input_click(hwnd)
+            _hotkey(win32con.VK_CONTROL, ord("A"))
+            _key(win32con.VK_DELETE)
+            raise RuntimeError(
+                "kbd_send: no new image item in chat after Enter "
+                f"(target {group_name}); not reporting kbd-sent-image")
     log("kbd_send: sent image to group:", group_name, image_path)
     return "kbd-sent-image"
