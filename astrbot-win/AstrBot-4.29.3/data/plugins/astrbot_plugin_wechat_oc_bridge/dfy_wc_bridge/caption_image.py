@@ -96,38 +96,12 @@ def caption(path_or_url):
     return call_vl(data_url, "用中文描述这张图：先一句话说画面里有什么、什么氛围；"
                    "如果图里有文字，把文字内容原样写出来，不要漏掉标题和关键句子，不要客套话。")
 
-def take_screenshot():
-    """Capture the primary screen to a temp PNG, return its path or None."""
-    try:
-        from PIL import ImageGrab
-    except ImportError:
-        return None
-    path = os.path.join(tempfile.gettempdir(), "dafeiyu_screenshot.png")
-    img = ImageGrab.grab()
-    img.save(path, "PNG")
-    return path
-
-def _group_chat_open(expected_title=""):
-    """True when the WeChat window is showing a group conversation.
-
-    Deterministic UIA check (replaces asking Qwen to read the title bar
-    from pixels, which proved unreliable: 2026-12-11 the window WAS on
-    the target group yet Qwen still returned VISION_WRONG_CHAT, because
-    the full-screen screenshot is cluttered and the title is small).
-    Two conditions, both must hold:
-      1. UIA shows a mmui::ChatTitleBarChatRoomView (a group chat is open,
-         not the chat list and not a 1:1 DM).
-      2. last_open_chat.json names the expected group (prefix match, so a
-         trailing emoji like 🔞 is fine). The record's age is ignored:
-         the window stays on the last-opened chat until something switches
-         it, and only the bot opens chats on this laptop.
-    Returns False when UIA is unavailable or anything is unclear.
-    """
+def _weixin_hwnd():
+    """Handle of the WeChat main window, or None."""
     try:
         import win32gui
     except ImportError:
-        return False
-    hwnd = None
+        return None
     wins = []
     def _cb(h, _):
         try:
@@ -139,18 +113,48 @@ def _group_chat_open(expected_title=""):
     try:
         win32gui.EnumWindows(_cb, None)
     except Exception:
-        return False
+        return None
     for h, title, cls in wins:
         if title.lower() == "weixin" or cls == "Qt51514QWindowIcon":
-            hwnd = h
-            break
+            return h
+    return None
+
+
+def _verified_group_hwnd(expected_title=""):
+    """WeChat hwnd only when it provably shows the expected group.
+
+    Deterministic UIA check (replaces asking Qwen to read the title bar
+    from pixels, which proved unreliable: 2026-12-11 the window WAS on
+    the target group yet Qwen still returned VISION_WRONG_CHAT, because
+    the full-screen screenshot is cluttered and the title is small).
+    All must hold (2026-12-20 hardening):
+      1. The WeChat window is the FOREGROUND window. If the user is
+         actively using the laptop (another app, a popped-out chat, the
+         lock screen), refuse: screenshotting then could describe the
+         user's other conversation and quote it in the group. When the
+         bot operates unattended, its own sends leave WeChat in front.
+      2. UIA shows a mmui::ChatTitleBarChatRoomView (a group chat is
+         open, not the chat list and not a 1:1 DM).
+      3. last_open_chat.json names the expected group (prefix match, so
+         a trailing emoji like 🔞 is fine). The record's age is ignored:
+         the window stays on the last-opened chat until something
+         switches it, and only the bot opens chats on this laptop.
+    Returns None when anything is unclear (fail-closed).
+    """
+    hwnd = _weixin_hwnd()
     if not hwnd:
-        return False
+        return None
+    try:
+        import win32gui
+        if win32gui.GetForegroundWindow() != hwnd:
+            return None
+    except Exception:
+        return None
     try:
         import uiautomation as auto
         root = auto.ControlFromHandle(hwnd)
     except Exception:
-        return False
+        return None
     found_room = {"v": False}
     def _walk(ctrl, depth=0):
         if depth > 14 or found_room["v"]:
@@ -172,50 +176,97 @@ def _group_chat_open(expected_title=""):
     try:
         _walk(root)
     except Exception:
-        return False
+        return None
     if not found_room["v"]:
-        return False
+        return None
     if not expected_title:
-        return True
+        return hwnd
     try:
         with open(r"C:\dafeiyu-open\last_open_chat.json",
                   "r", encoding="utf-8") as f:
             rec = json.load(f)
         name = str(rec.get("name") or "").strip()
     except Exception:
-        return False
+        return None
     if not name:
-        return False
-    return name == expected_title or name.startswith(expected_title) \
-        or expected_title.startswith(name)
+        return None
+    if name == expected_title or name.startswith(expected_title) \
+            or expected_title.startswith(name):
+        return hwnd
+    return None
+
+
+def take_screenshot(hwnd):
+    """Capture ONLY the WeChat window to a unique temp PNG.
+
+    Cropping to the window rect (2026-12-20) keeps the rest of the
+    desktop -- other apps, notifications, documents -- out of the
+    image sent to the vision API. The old full-screen grab shipped
+    whatever was on screen to a third-party cloud. Unique temp name
+    so overlapping captions cannot read each other's screenshot; the
+    caller deletes the file after use.
+    """
+    try:
+        from PIL import ImageGrab
+        import win32gui
+    except ImportError:
+        return None
+    try:
+        # Physical pixels: without DPI awareness GetWindowRect returns
+        # scaled coords at 125% and the crop lands on the wrong region.
+        import ctypes
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+    try:
+        l, t, r, b = win32gui.GetWindowRect(hwnd)
+        if r - l < 200 or b - t < 200:
+            return None
+        img = ImageGrab.grab(bbox=(l, t, r, b))
+    except Exception:
+        return None
+    fd, path = tempfile.mkstemp(prefix="dafeiyu_shot_", suffix=".png")
+    os.close(fd)
+    img.save(path, "PNG")
+    return path
+
 
 def caption_screenshot(expected_title=""):
     """Describe the latest image in a screenshot of the WeChat window.
 
     expected_title: display name of the conversation the image should
-    come from. Before screenshotting, _group_chat_open verifies via UIA
-    that a group conversation is open and that the last-opened chat is
-    this group; otherwise return VISION_WRONG_CHAT and describe nothing
-    -- the caller treats any VISION_* as "no caption".
+    come from. Before screenshotting, _verified_group_hwnd checks the
+    WeChat window is foreground, shows a group conversation, and the
+    last-opened chat is this group; otherwise return VISION_WRONG_CHAT
+    and describe nothing -- the caller treats any VISION_* as "no
+    caption". The screenshot is cropped to the WeChat window and the
+    temp file is deleted after the vision call.
     (2026-12-07: the window was on the chat list and Qwen described a
     list row as a poster. 2026-12-11: asking Qwen itself to read the
     title bar from the cluttered screenshot proved unreliable, so the
     check is now deterministic UIA instead.)
     """
-    if not _group_chat_open(expected_title):
+    hwnd = _verified_group_hwnd(expected_title)
+    if not hwnd:
         return "VISION_WRONG_CHAT"
-    path = take_screenshot()
+    path = take_screenshot(hwnd)
     if not path:
         return "VISION_NO_PIL: Pillow not available for screenshots"
-    data_url = image_to_data_url(path)
-    prompt = (
-        "这是一张微信聊天窗口的截图。聊天记录里可能有多张图片，"
-        "请只描述最下方、最新一条消息里的那张图片或照片：先一句话说画面里有什么；"
-        "如果图片里有文字，把文字内容原样写出来，不要漏掉标题和关键句子。"
-        "不要描述聊天界面本身（用户名、时间、其他消息、头像、表情符号），"
-        "也不要描述上面较早的图片，只关注最下面那一张。"
-    )
-    return call_vl(data_url, prompt)
+    try:
+        data_url = image_to_data_url(path)
+        prompt = (
+            "这是一张微信聊天窗口的截图。聊天记录里可能有多张图片，"
+            "请只描述最下方、最新一条消息里的那张图片或照片：先一句话说画面里有什么；"
+            "如果图片里有文字，把文字内容原样写出来，不要漏掉标题和关键句子。"
+            "不要描述聊天界面本身（用户名、时间、其他消息、头像、表情符号），"
+            "也不要描述上面较早的图片，只关注最下面那一张。"
+        )
+        return call_vl(data_url, prompt)
+    finally:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
 
 if __name__ == "__main__":
     # The laptop console defaults to cp1252, which crashes on printing

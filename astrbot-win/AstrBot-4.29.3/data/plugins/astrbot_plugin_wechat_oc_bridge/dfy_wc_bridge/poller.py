@@ -223,6 +223,19 @@ def _sticker_moods(caption: str) -> set[str]:
 # collect_stickers.py (cron, every 5 min) from the two whitelisted groups.
 STICKER_DIR = r"C:\dafeiyu-open\stickers"
 STICKER_REPLY_CHANCE = 0.4
+# Flood throttle (2026-12-20): the 40% roll had no cooldown or quota,
+# so a sticker flood produced a sticker reply every ~2.5 messages,
+# each costing a caption call plus a keyboard send inside the
+# sequential pump -- @ replies queued behind sticker spam. Cap the
+# rate; a throttled sticker just falls through to caption+silence.
+STICKER_REPLY_COOLDOWN_S = 60.0
+STICKER_REPLY_MAX_PER_10MIN = 3
+# Bare-media caption budget (2026-12-20): every [图片]/[表情] that
+# does not get a sticker reply still runs a caption (screenshot +
+# Qwen, up to CAPTION_TIMEOUT_S) inside the pump. In a flood that is
+# the real stall. Space bare-media captions out; @-question caption
+# attach is NOT throttled (that path must stay responsive).
+BARE_MEDIA_CAPTION_MIN_INTERVAL_S = 20.0
 STICKER_EXTS = {".png", ".gif", ".jpg", ".jpeg", ".webp"}
 # Smart sticker pick (2026-12-04): the library is batch-captioned into
 # captions.json (caption_stickers.py, Qwen3-VL). When the bot answers a
@@ -492,6 +505,10 @@ class WechatPoller:
         self._last_owner_bypass: dict[str, float] = {}
         # Self-throttle: proactive reply timestamps per chat (last 10 min).
         self._proactive_times: dict[str, deque[float]] = {}
+        # Sticker-reply flood throttle: attempt timestamps (last 10 min)
+        # and last bare-media caption time. See STICKER_REPLY_* above.
+        self._sticker_reply_times: deque[float] = deque()
+        self._last_bare_caption_ts: float = 0.0
         # Debounce batches, keyed by chat_uid. Each batch:
         # {"sender": str, "items": [...], "first_ts": float,
         #  "last_ts": float, "has_mention": bool}.
@@ -1114,6 +1131,18 @@ class WechatPoller:
             return False
         if chat not in ALLOWED_GROUP_UIDS:
             return False
+        # Flood throttle before the chance roll and before any caption
+        # call: in a sticker flood this returns immediately and the
+        # message falls through to caption+silence.
+        now = time.time()
+        while (self._sticker_reply_times
+               and now - self._sticker_reply_times[0] > 600):
+            self._sticker_reply_times.popleft()
+        if (len(self._sticker_reply_times) >= STICKER_REPLY_MAX_PER_10MIN
+                or (self._sticker_reply_times
+                    and now - self._sticker_reply_times[-1]
+                    < STICKER_REPLY_COOLDOWN_S)):
+            return False
         if random.random() >= STICKER_REPLY_CHANCE:
             return False
         mood_text = None
@@ -1154,6 +1183,10 @@ class WechatPoller:
         path = self._pick_sticker(mood_text)
         if not path:
             return False
+        # Count the attempt (not just successes): a failed send still
+        # consumed pump time, and the throttle exists to bound both
+        # spam and stall.
+        self._sticker_reply_times.append(time.time())
         ok = await self.client.send_image(chat, path)
         if ok:
             self._note_bot_send(chat)
@@ -1247,6 +1280,20 @@ class WechatPoller:
             self._cache_image_caption(item)
             logger.info("[wechat_bridge] video unseen, marked as such")
             return item
+        # Flood budget: bare-media captions run inside the sequential
+        # pump (screenshot + Qwen). Space them out; a throttled image
+        # is marked unseen (honest) instead of stalling @ replies
+        # behind a photo flood. @-question attach captions bypass
+        # this (they call _caption_sync directly).
+        now = time.time()
+        if now - self._last_bare_caption_ts < BARE_MEDIA_CAPTION_MIN_INTERVAL_S:
+            label = text.strip("[]")
+            item = dict(item)
+            item["content"] = f"[{label}：我看不到这张图的内容，不要猜测图片里有什么]"
+            self._cache_image_caption(item)
+            logger.info("[wechat_bridge] bare-media caption throttled, marked unseen")
+            return item
+        self._last_bare_caption_ts = now
         url = self._caption_url(item)
         desc = None
         if url:
