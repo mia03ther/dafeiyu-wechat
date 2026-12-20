@@ -1622,13 +1622,17 @@ def _chat_items_snapshot(hwnd: int | None):
 
     Image bubbles are mmui::ChatImageItemView (probed live 2026-12-19);
     text bubbles mmui::ChatTextItemView, timestamps mmui::ChatItemView.
-    tail_signature is the last 3 items as (class, name-prefix) pairs:
-    the UIA tree only holds viewport items, so counts can stay flat
-    when a new message scrolls the oldest out -- a changed tail ending
-    in an image still proves something was added. Returns None when
-    the tree is unreadable (no items at all / UIA collapsed) so the
-    caller can fall back to weaker evidence instead of failing a send
-    it cannot verify.
+    tail_signature is the last 3 items as (class, name-prefix) pairs
+    plus the last item's UIA RuntimeId: the tree only holds viewport
+    items, so counts can stay flat when a new message scrolls the
+    oldest out -- a changed tail ending in an image still proves
+    something was added. RuntimeId matters when the tail is all
+    images (rapid sticker sends): class+name are identical
+    ('Image'), and without identity a delivered sticker looks like
+    nothing changed (false failures 2026-12-19 21:39, 12-20 04:47).
+    Returns None when the tree is unreadable (no items at all / UIA
+    collapsed) so the caller can fall back to weaker evidence instead
+    of failing a send it cannot verify.
     """
     if not hwnd:
         return None
@@ -1638,6 +1642,7 @@ def _chat_items_snapshot(hwnd: int | None):
     except Exception:
         return None
     items = []
+    last_rid = [None]
 
     def _walk(ctrl, depth=0):
         if depth > 20:
@@ -1649,6 +1654,10 @@ def _chat_items_snapshot(hwnd: int | None):
             return
         if cls.endswith("ItemView") and "Chat" in cls:
             items.append((cls, name[:20]))
+            try:
+                last_rid[0] = tuple(ctrl.GetRuntimeId() or ())
+            except Exception:
+                last_rid[0] = None
         try:
             children = ctrl.GetChildren()
         except Exception:
@@ -1663,7 +1672,7 @@ def _chat_items_snapshot(hwnd: int | None):
     if not items:
         return None
     img = sum(1 for c, _n in items if c == "mmui::ChatImageItemView")
-    return img, len(items), tuple(items[-3:])
+    return img, len(items), (tuple(items[-3:]), last_rid[0])
 
 
 def kbd_send_image(group_name: str, image_path: str) -> str:
@@ -1730,7 +1739,8 @@ def kbd_send_image(group_name: str, image_path: str) -> str:
                 break
             b_img, b_total, b_tail = before
             a_img, a_total, a_tail = after
-            a_last_img = bool(a_tail) and a_tail[-1][0] == "mmui::ChatImageItemView"
+            a_items = a_tail[0]
+            a_last_img = bool(a_items) and a_items[-1][0] == "mmui::ChatImageItemView"
             if (a_img > b_img
                     or (a_total > b_total and a_last_img)
                     or (a_last_img and a_tail != b_tail)):
