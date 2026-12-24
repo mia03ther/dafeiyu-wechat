@@ -181,7 +181,60 @@ def _main_weixin_hwnd() -> int | None:
     return best
 
 
+def _force_foreground(hwnd: int) -> bool:
+    """Bring hwnd to foreground despite Windows foreground lock.
+
+    A background process calling SetForegroundWindow is refused (the
+    taskbar button just flashes) whenever the user is actively working
+    in another app -- 2026-12-24 every send aborted while the owner
+    used Chrome. Two standard workarounds, both still verified by the
+    caller before any keystroke:
+    1. AttachThreadInput to the current foreground thread (and the
+       target's), which makes this thread part of the foreground
+       input queue so SetForegroundWindow is honoured.
+    2. A synthetic Alt press, which resets the foreground-lock timer.
+    Returns True only when GetForegroundWindow() == hwnd.
+    """
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    fg = win32gui.GetForegroundWindow()
+    if fg == hwnd:
+        return True
+    cur_tid = kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+    attached = []
+    try:
+        for tid in {fg_tid, tgt_tid}:
+            if tid and tid != cur_tid:
+                if user32.AttachThreadInput(cur_tid, tid, True):
+                    attached.append(tid)
+        win32gui.BringWindowToTop(hwnd)
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception as exc:  # noqa: BLE001
+            log("kbd_send focus(attach) FAIL:", exc)
+        user32.SetActiveWindow(hwnd)
+    finally:
+        for tid in attached:
+            user32.AttachThreadInput(cur_tid, tid, False)
+    time.sleep(0.3)
+    if win32gui.GetForegroundWindow() == hwnd:
+        return True
+    # Alt-key trick: a synthetic menu keypress lifts the lock.
+    try:
+        win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
+        win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+        win32gui.SetForegroundWindow(hwnd)
+    except Exception as exc:  # noqa: BLE001
+        log("kbd_send focus(alt) FAIL:", exc)
+    time.sleep(0.3)
+    return win32gui.GetForegroundWindow() == hwnd
+
+
 def _focus(hwnd: int) -> bool:
+    if win32gui.GetForegroundWindow() == hwnd:
+        return True
     try:
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
     except Exception:
@@ -191,8 +244,10 @@ def _focus(hwnd: int) -> bool:
         win32gui.SetForegroundWindow(hwnd)
     except Exception as exc:  # noqa: BLE001
         log("kbd_send focus FAIL:", exc)
-    time.sleep(0.8)
-    return win32gui.GetForegroundWindow() == hwnd
+    time.sleep(0.5)
+    if win32gui.GetForegroundWindow() == hwnd:
+        return True
+    return _force_foreground(hwnd)
 
 
 def _focus_or_abort(hwnd: int) -> None:
