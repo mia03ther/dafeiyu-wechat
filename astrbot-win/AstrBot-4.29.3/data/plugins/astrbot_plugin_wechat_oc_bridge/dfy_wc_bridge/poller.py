@@ -2375,6 +2375,13 @@ class WechatPoller:
         if chat_uid not in ALLOWED_GROUP_UIDS:
             return False
         code = self._root_code()
+        # Owner habitually @s the bot first ("@大肥鱼 sudo 查余额",
+        # 2026-12-24/25: silently fell through to the LLM). Strip a
+        # leading @mention when what follows starts with the code.
+        if code and text.startswith("@"):
+            m = re.match(r"^@\S+[\s\u2005]+", text)
+            if m and text[m.end():].startswith(code):
+                text = text[m.end():]
         # Word boundary: "sudoku..." starts with the code "sudo" but
         # is not a root command. Require code + whitespace (or bare
         # code = help).
@@ -2417,7 +2424,7 @@ class WechatPoller:
             self._root_audit(sender_uid, cmd, "ok")
             await self._root_send(chat_uid, self._root_whitelist_text())
             return True
-        if cmd == "查余额":
+        if cmd in ("查余额", "余额", "余额查询"):
             self._root_audit(sender_uid, cmd, "ok")
             await self._root_send(chat_uid, self._root_balance_text())
             return True
