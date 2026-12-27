@@ -298,6 +298,11 @@ def _websearch_looks_like_question(text: str) -> bool:
     t = re.sub(r"@\S+", "", str(text or "")).strip()
     if not t or t in ("[表情]", "[图片]", "[视频]"):
         return False
+    # Personal/emotional asks are not searchable facts ("我还有一个点
+    # 考试怎么办" 2026-12-27: "怎么" triggered a Bing search, junk
+    # results, bot narrated the failed search instead of comforting).
+    if any(w in t for w in ("怎么办", "我该", "帮帮我", "救命", "好难", "不想", "好累", "焦虑")):
+        return False
     if "?" in t or "？" in t:
         return True
     if any(w in t for w in ("怎么", "是什么", "什么是", "为什么", "求解", "怎么做", "如何", "答案")):
@@ -1520,16 +1525,15 @@ class WechatPoller:
             return item
         item = dict(item)
         if not results:
-            item["content"] = (
-                text + "\n[联网搜索：没有找到相关结果，请老实说搜不到，不要编答案。]"
-            )
+            # No injection: telling the LLM "say you couldn't find it"
+            # made it narrate the search instead of just answering.
             logger.info(f"[wechat_bridge] 联网搜索无结果: {query[:40]}")
             return item
         lines = ["[联网搜索结果（Bing）：]"]
         for i, r in enumerate(results[:WEBSEARCH_MAX_RESULTS], 1):
             domain = urllib.parse.urlparse(r.get("url") or "").netloc or "bing"
             lines.append(f"{i}. {r['title']} — {r['snippet']}（来源：{domain}）")
-        lines.append("请根据以上搜索结果简短回答；如果结果里没有答案，就说不知道，不要编造。")
+        lines.append("搜索结果与问题相关才参考；无关就完全忽略、按平时一样回答。绝不提搜索/搜到/搜不到，不要编造事实。")
         item["content"] = text + "\n" + "\n".join(lines)
         logger.info(f"[wechat_bridge] 联网搜索: {query[:40]} -> {len(results)} 条")
         return item
