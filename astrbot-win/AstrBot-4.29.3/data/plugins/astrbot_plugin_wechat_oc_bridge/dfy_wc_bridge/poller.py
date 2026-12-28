@@ -289,6 +289,7 @@ FILLERS = {
     "哈哈", "呵呵", "嘿嘿", "嗯", "哦", "啊", "好", "好的", "ok", "OK", "收到",
     "嗯嗯", "哦哦", "啊啊", "哈哈哈", "呵呵呵", "哈哈哈哈", "是的", "对的",
     "没错", "同意", "可以", "行", "好吧", "嗯呢", "哦哦哦", "好的好的",
+    "牛哇", "牛啊", "确实", "对啊", "是啊", "哇哦", "厉害了", "强啊",
     "哈哈哈哈哈", "笑死", "牛", "牛逼", "厉害", "666", "6",
 }
 
@@ -1702,7 +1703,7 @@ class WechatPoller:
         """The pre-MaiBot fixed-table gate (unchanged). Used for 广外 and
         when the P1 kill-switch flag exists."""
         now = time.time()
-        cooldown = float(self.settings.get("proactive_cooldown_seconds") or 180)
+        cooldown = max(45.0, float(self.settings.get("proactive_cooldown_seconds") or 180))
         last = self._last_proactive.get(chat, 0.0)
         if now - last < cooldown:
             return False
@@ -1746,7 +1747,7 @@ class WechatPoller:
                             "reason": "not_viewed"})
             return False, "not_viewed"
         now = time.time()
-        cooldown = float(self.settings.get("proactive_cooldown_seconds") or 180)
+        cooldown = max(45.0, float(self.settings.get("proactive_cooldown_seconds") or 180))
         last = self._last_proactive.get(chat, 0.0)
         if now - last < cooldown:
             self._gate_log({"chat": chat, "p": None, "allowed": False,
