@@ -1707,6 +1707,11 @@ class WechatPoller:
         last = self._last_proactive.get(chat, 0.0)
         if now - last < cooldown:
             return False
+        # Scheduled sends (greeting/poster) don't touch _last_proactive;
+        # don't proactively reply right after any bot message (2026-12-28
+        # 22:22 night greeting + instant proactive follow-up).
+        if now - self._last_bot_ts.get(chat, 0.0) < 90:
+            return False
         window = 600.0
         times = self._proactive_times.get(chat)
         if times is None:
@@ -1749,7 +1754,7 @@ class WechatPoller:
         now = time.time()
         cooldown = max(45.0, float(self.settings.get("proactive_cooldown_seconds") or 180))
         last = self._last_proactive.get(chat, 0.0)
-        if now - last < cooldown:
+        if now - last < cooldown or now - self._last_bot_ts.get(chat, 0.0) < 90:
             self._gate_log({"chat": chat, "p": None, "allowed": False,
                             "reason": "cooldown"})
             return False, "cooldown"
