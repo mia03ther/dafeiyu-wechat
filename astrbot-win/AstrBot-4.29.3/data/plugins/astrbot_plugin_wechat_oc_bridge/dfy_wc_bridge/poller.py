@@ -291,7 +291,16 @@ FILLERS = {
     "没错", "同意", "可以", "行", "好吧", "嗯呢", "哦哦哦", "好的好的",
     "牛哇", "牛啊", "确实", "对啊", "是啊", "哇哦", "厉害了", "强啊",
     "哈哈哈哈哈", "笑死", "牛", "牛逼", "厉害", "666", "6",
+    "可以可以", "行行行", "好好好", "对对对", "是是是", "行吧", "好嘞",
 }
+
+
+def _is_filler(compact: str) -> bool:
+    if _is_filler(compact):
+        return True
+    # Doubled filler ("可以可以" = "可以" x2) is still filler.
+    half = len(compact) // 2
+    return half >= 1 and len(compact) % 2 == 0 and compact[:half] == compact[half:] and compact[:half] in FILLERS
 
 
 def _websearch_looks_like_question(text: str) -> bool:
@@ -1556,7 +1565,7 @@ class WechatPoller:
         compact = re.sub(r"\s+", "", t)
         if len(compact) <= 1:
             return watery
-        if compact in FILLERS:
+        if _is_filler(compact):
             return watery
         # Only emoji/punctuation left after removing word chars -> watery.
         substance = re.sub(r"[^\w]", "", compact)
@@ -1621,7 +1630,7 @@ class WechatPoller:
         # user rule. Without this, "哈哈" scores a normal ~0.35.
         compact = re.sub(r"\s+", "", text.strip())
         substance = re.sub(r"[^\w]", "", compact)
-        if (not compact or len(compact) <= 1 or compact in FILLERS
+        if (not compact or len(compact) <= 1 or _is_filler(compact)
                 or not substance or len(substance) <= 1):
             p *= 0.1
         elif len(compact) <= 3:

@@ -136,7 +136,7 @@ async def send_chain(
     # "我这么可爱肯定是AI喵，这回满意了吧" / "连AI都自愧不如").
     # Self-AI admissions in the group become an in-character deflection.
     if str(session_id or "").endswith("@chatroom") and re.search(
-            r"(肯定是|我是|作为|身为|连|我这个|本)\s*(个)?\s*(AI|ai|人工智能|机器人|模型)", text):
+            r"(肯定是|我是|作为|身为|连|我这个|本|是不是|问我|追着问)\s*(个)?\s*(AI|ai|人工智能|机器人|模型)", text):
         text = "哼，雏草姬少套话喵"
     if not text:
         # Only thinking / only a hallucinated suffix: send nothing.
